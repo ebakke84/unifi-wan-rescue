@@ -1,0 +1,56 @@
+name: Build apps
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: UniFi-WAN-Rescue-Windows
+          - os: macos-latest          # Apple Silicon
+            artifact: UniFi-WAN-Rescue-macOS
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt pyinstaller
+
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        run: >
+          pyinstaller --noconfirm --onefile --windowed
+          --name "UniFi WAN Rescue"
+          --add-data "uxg-wan-rescue.sh;."
+          uxg_wan_rescue_gui.py
+
+      - name: Build (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          pyinstaller --noconfirm --windowed \
+            --name "UniFi WAN Rescue" \
+            --osx-bundle-identifier no.example.unifiwanrescue \
+            --add-data "uxg-wan-rescue.sh:." \
+            uxg_wan_rescue_gui.py
+          cd dist && ditto -c -k --keepParent "UniFi WAN Rescue.app" "UniFi WAN Rescue-macOS.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            dist/*.exe
+            dist/*.zip
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.exe
+            dist/*.zip
