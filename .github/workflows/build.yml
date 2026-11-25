@@ -5,9 +5,13 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+permissions:
+  contents: write   # trengs for å legge byggene i releasen
+
 jobs:
   build:
     strategy:
+      fail-fast: false   # ett bygg som feiler, stopper ikke det andre
       matrix:
         include:
           - os: windows-latest
@@ -30,6 +34,11 @@ jobs:
           --add-data "uxg-wan-rescue.sh;."
           uxg_wan_rescue_gui.py
 
+      - name: Rename (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: mv "dist/UniFi WAN Rescue.exe" "dist/UniFi-WAN-Rescue.exe"
+
       - name: Build (macOS)
         if: runner.os == 'macOS'
         run: |
@@ -38,7 +47,7 @@ jobs:
             --osx-bundle-identifier no.example.unifiwanrescue \
             --add-data "uxg-wan-rescue.sh:." \
             uxg_wan_rescue_gui.py
-          cd dist && ditto -c -k --keepParent "UniFi WAN Rescue.app" "UniFi WAN Rescue-macOS.zip"
+          cd dist && ditto -c -k --keepParent "UniFi WAN Rescue.app" "UniFi-WAN-Rescue-macOS.zip"
 
       - uses: actions/upload-artifact@v4
         with:
