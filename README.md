@@ -64,7 +64,7 @@ The `xattr` line removes the "downloaded from the internet" flag that makes macO
 the app. It only needs to be done once per download.
 
 If it still won't start, check the architecture: the release build is for Apple Silicon
-(M1 or newer). On an Intel Mac (" → About This Mac" shows *Intel*), build it yourself (see *Build*).
+(M1 or newer). On an Intel Mac (Apple menu → About This Mac shows *Intel*), build it yourself (see *Build*).
 
 To remove these warnings, sign the app: an Apple Developer ID (with notarization)
 for macOS, and a code-signing certificate for Windows.
