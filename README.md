@@ -43,7 +43,28 @@ To run from source: `pip install paramiko` then `python uxg_wan_rescue_gui.py`.
 ## First launch warnings (unsigned app)
 
 - **Windows**: SmartScreen says "Windows protected your PC". Click *More info* → *Run anyway*.
-- **macOS**: right-click the app → *Open* → *Open*. (Or System Settings → Privacy & Security → *Open Anyway*.)
+- **macOS**: the app is not notarized, so macOS blocks it ("can't be opened", "damaged",
+  or "Apple could not verify…"). On macOS 15 and later, right-click → *Open* no longer
+  helps. Use the Terminal fix below, or System Settings → Privacy & Security → *Open Anyway*.
+
+### macOS: install and unblock from Terminal
+
+Download `UniFi-WAN-Rescue-macOS.zip` from the latest release, then paste this into Terminal:
+
+```bash
+cd ~/Downloads
+[ -d "UniFi WAN Rescue.app" ] || unzip -oq UniFi-WAN-Rescue-macOS.zip
+rm -rf "/Applications/UniFi WAN Rescue.app"
+mv "UniFi WAN Rescue.app" /Applications/
+xattr -dr com.apple.quarantine "/Applications/UniFi WAN Rescue.app"
+open "/Applications/UniFi WAN Rescue.app"
+```
+
+The `xattr` line removes the "downloaded from the internet" flag that makes macOS block
+the app. It only needs to be done once per download.
+
+If it still won't start, check the architecture: the release build is for Apple Silicon
+(M1 or newer). On an Intel Mac (" → About This Mac" shows *Intel*), build it yourself (see *Build*).
 
 To remove these warnings, sign the app: an Apple Developer ID (with notarization)
 for macOS, and a code-signing certificate for Windows.
