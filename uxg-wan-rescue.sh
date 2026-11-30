@@ -150,36 +150,81 @@ fi
 say
 say "Applying..."
 
-# 1. Stop any DHCP client on the WAN
+# ---------- helpers for the apply phase ----------
+# Exact IPv4 match: 10.0.0.2 must not match 10.0.0.20 or 110.0.0.2
+ip_re()     { printf '%s' "$1" | sed 's/\./\\./g'; }
+has_ip()    { grep -Eq "(^|[^0-9.])$(ip_re "$1")([^0-9.]|\$)"; }
+swap_ip()   { local r; r="$(ip_re "$1")"; sed -E "s/(^|[^0-9.])$r([^0-9.]|\$)/\1$2\2/g; s/(^|[^0-9.])$r([^0-9.]|\$)/\1$2\2/g"; }
+dns_ok()    { if command -v getent >/dev/null 2>&1; then getent ahosts ui.com >/dev/null 2>&1; else nslookup ui.com >/dev/null 2>&1; fi; }
+# Does table name $1 belong to interface $2? (e.g. "201.eth1" -> eth1, not eth10)
+tbl_for_if() { awk -v t="$1" -v w="$2" 'BEGIN{n=length(w); l=length(t); s=substr(t,l-n+1);
+               if (s==w && (l==n || substr(t,l-n,1) ~ /[^A-Za-z0-9]/)) exit 0; exit 1}'; }
+
+# 0. Find the routing tables this WAN uses BEFORE the old address is removed:
+#    removing it can make the kernel drop the routes that tell us which tables to fix.
+TABLES=$( {
+  ip -4 route show table all 2>/dev/null | awk -v w="$WAN" '
+    { dev=""; tbl="main";
+      for(i=1;i<=NF;i++){ if($i=="dev")dev=$(i+1); if($i=="table")tbl=$(i+1) }
+      if(dev==w && tbl!="local") print tbl }'
+  for t in $(ip rule show 2>/dev/null | grep -oE 'lookup [^ ]+' | awk '{print $2}' | sort -u); do
+    tbl_for_if "$t" "$WAN" && echo "$t"
+  done
+  echo main
+} | grep -v '^$' | sort -u )
+
+# 1. Stop any DHCP client and any PPPoE session on this WAN
 for p in $(pgrep -f "udhcpc.*$WAN|dhclient.*$WAN" 2>/dev/null); do run "kill $p"; done
+PPP_IFS=""
+for p in $(pgrep -x pppd 2>/dev/null); do
+  cmd=$(tr '\0' ' ' </proc/$p/cmdline 2>/dev/null)
+  peer=$(echo "$cmd" | awk '{for(i=1;i<NF;i++) if($i=="call"||$i=="file"){print $(i+1); exit}}')
+  [ -n "$peer" ] && [ ! -f "$peer" ] && peer="/etc/ppp/peers/$peer"
+  if echo " $cmd " | grep -qE "[ =]$WAN[ ]" || { [ -f "$peer" ] && grep -qwE "(nic-)?$WAN" "$peer"; }; then
+    for pf in /var/run/ppp*.pid /run/ppp*.pid; do
+      [ -f "$pf" ] && [ "$(head -1 "$pf")" = "$p" ] && PPP_IFS="$PPP_IFS $(basename "$pf" .pid)"
+    done
+    warn "Stopping the old PPPoE session on $WAN (pppd $p)"
+    run "kill $p"
+  fi
+done
 
 # 2. New address
 run "ip -4 addr flush dev $WAN"
 run "ip link set dev $WAN up"
 run "ip -4 addr add $ADDR dev $WAN"
 
-# 3. Default routes (UniFi uses per-WAN routing tables as well as main)
-TABLES=$(ip -4 route show table all | awk -v w="$WAN" '
-  /^default/ { dev=""; tbl="main";
-    for(i=1;i<=NF;i++){ if($i=="dev")dev=$(i+1); if($i=="table")tbl=$(i+1) }
-    if(dev==w) print tbl }')
-for t in $(printf "%s\nmain\n" "$TABLES" | grep -v '^$' | sort -u); do
-  run "ip -4 route replace default via $GW dev $WAN table $t"
+# 3. Default routes in every table this WAN uses (UniFi uses per-WAN tables as well as main).
+#    Old defaults on this WAN (or its PPPoE link) are removed first, so they can't win on metric.
+#    "onlink" lets this work for /32 addresses where the gateway is outside the subnet.
+for t in $TABLES; do
+  ip -4 route show default table "$t" 2>/dev/null | while read -r r; do
+    d=$(echo "$r" | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+    case " $WAN $PPP_IFS " in *" $d "*) run "ip -4 route del $r table $t" ;; esac
+  done
+  run "ip -4 route replace default via $GW dev $WAN onlink table $t"
 done
 
-# 4. NAT rules that point at the old IP
+# 4. NAT rules that name the old IP: replaced IN PLACE (iptables -R), so rule order is kept.
+#    Exact match only, so other public IPs in the same range are left alone.
 for old in $OLDIPS; do
   [ "$old" = "$NEWIP" ] && continue
-  iptables -t nat -S 2>/dev/null | grep -F -- "$old" | grep -- '^-A' | while read -r rule; do
-    run "iptables -t nat ${rule/-A /-D }"
-    run "iptables -t nat ${rule//$old/$NEWIP}"
+  for chain in $(iptables -t nat -S 2>/dev/null | awk '$1=="-A"{print $2}' | sort -u); do
+    n=0
+    while read -r rule; do
+      n=$((n+1))
+      printf '%s\n' "$rule" | has_ip "$old" || continue
+      spec="${rule#-A $chain }"
+      run "iptables -t nat -R $chain $n $(printf '%s\n' "$spec" | swap_ip "$old" "$NEWIP")"
+    done < <(iptables -t nat -S "$chain" 2>/dev/null | grep '^-A')
   done
 done
 
-# 5. Temporary DNS
-if [ "$DRY" -eq 1 ] || ! nslookup ui.com >/dev/null 2>&1; then
+# 5. Temporary DNS (edits the real file if /etc/resolv.conf is a symlink, so the link is kept)
+RESOLV=$(readlink -f /etc/resolv.conf 2>/dev/null || echo /etc/resolv.conf)
+if [ "$DRY" -eq 1 ] || ! dns_ok; then
   for d in ${DNS//,/ }; do
-    run "grep -q '^nameserver $d\$' /etc/resolv.conf || sed -i '1i nameserver $d' /etc/resolv.conf"
+    run "grep -q '^nameserver $d\$' '$RESOLV' || sed -i '1i nameserver $d' '$RESOLV'"
   done
 fi
 
@@ -193,7 +238,23 @@ F=0; GWFAIL=0
 if ip -4 addr show dev "$WAN" | grep -q "inet $ADDR"; then ok "New IP is set on $WAN"; else bad "New IP is not on $WAN (the gateway may have put the old one back)"; F=1; fi
 if ping -c 3 -W 2 -I "$WAN" "$GW" >/dev/null 2>&1; then ok "Provider gateway answers"; else bad "Provider gateway does not answer"; F=1; GWFAIL=1; fi
 if ping -c 3 -W 2 1.1.1.1 >/dev/null 2>&1; then ok "Internet works"; else bad "No internet"; F=1; fi
-if nslookup ui.com >/dev/null 2>&1; then ok "Name lookup (DNS) works"; else bad "Name lookup (DNS) does not work"; F=1; fi
+if dns_ok; then ok "Name lookup (DNS) works"; else bad "Name lookup (DNS) does not work"; F=1; fi
+
+# 7. Controller contact (information only: it can take a minute or two)
+if [ "$F" -eq 0 ] && command -v mca-cli-op >/dev/null 2>&1; then
+  say "Checking contact with the UniFi controller (up to 60 seconds)..."
+  CS=""
+  for _ in 1 2 3 4 5 6; do
+    CS=$(mca-cli-op info 2>/dev/null | grep -E '^\s*Status' | head -1 | sed 's/^\s*//')
+    echo "$CS" | grep -qi 'connected' && ! echo "$CS" | grep -qiE 'disconnected|unable' && break
+    sleep 10
+  done
+  if echo "$CS" | grep -qi 'connected' && ! echo "$CS" | grep -qiE 'disconnected|unable'; then
+    ok "Controller: ${CS#*:}"
+  else
+    warn "Controller not confirmed yet (${CS:-no status}). Ask the UniFi admin to check in a few minutes."
+  fi
+fi
 
 say
 if [ "$F" -eq 0 ]; then
