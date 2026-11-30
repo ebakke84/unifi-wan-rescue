@@ -14,6 +14,7 @@ import os
 import platform
 import queue
 import re
+import shlex
 import subprocess
 import sys
 import threading
@@ -30,7 +31,8 @@ SCRIPT_NAME = "uxg-wan-rescue.sh"
 
 # Lists ports on the gateway as: name|state|ips|default-mark
 LIST_PORTS_CMD = r"""
-DEF=$(ip -4 route show table all 2>/dev/null | awk '/^default/ {for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+DEF=$(ip -4 route show default 2>/dev/null | awk '{m=0; for(i=1;i<=NF;i++){if($i=="dev")d=$(i+1); if($i=="metric")m=$(i+1)} print m, d}' | sort -n | awk 'NR==1{print $2}')
+[ -n "$DEF" ] || DEF=$(ip -4 route show table all 2>/dev/null | awk '/^default/ {for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
 for ifc in $(ip -o link show | awk -F': ' '{print $2}' | cut -d@ -f1 | grep -E '^eth[0-9]+(\.[0-9]+)?$|^sfp'); do
   st=$(cat /sys/class/net/$ifc/operstate 2>/dev/null)
   ips=$(ip -4 -o addr show dev $ifc 2>/dev/null | awk '{print $4}' | paste -sd, -)
@@ -56,6 +58,18 @@ def guess_lan_gateway() -> str:
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
             m = re.search(r"^\s*0\.0\.0\.0\s+0\.0\.0\.0\s+(\d+\.\d+\.\d+\.\d+)", out, re.M)
         else:
+            # With both Wi-Fi and a cable connected, prefer the gateway on the cable.
+            hw = subprocess.run(["networksetup", "-listallhardwareports"], capture_output=True,
+                                text=True, timeout=5).stdout
+            wifi_devs = set(re.findall(r"Hardware Port: Wi-Fi\s*\nDevice:\s*(\S+)", hw))
+            routes = subprocess.run(["netstat", "-rn", "-f", "inet"], capture_output=True,
+                                    text=True, timeout=5).stdout
+            gws = [(ln.split()[1], ln.split()[3]) for ln in routes.splitlines()
+                   if ln.startswith("default") and len(ln.split()) >= 4
+                   and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", ln.split()[1])]
+            wired = [g for g, dev in gws if dev not in wifi_devs]
+            if wired or gws:
+                return (wired or [g for g, _ in gws])[0]
             out = subprocess.run(["route", "-n", "get", "default"], capture_output=True,
                                  text=True, timeout=5).stdout
             m = re.search(r"gateway:\s*(\d+\.\d+\.\d+\.\d+)", out)
@@ -99,6 +113,9 @@ def validate(ip: str, mask: str, gw: str):
                          "Check the IP, mask and gateway against what the provider gave you.")
     if prefix < 31 and ip_a in (net.network_address, net.broadcast_address):
         raise ValueError(f"{ip_a} can't be used with this mask (it's the network or broadcast address).")
+    if prefix < 31 and gw_a in (net.network_address, net.broadcast_address):
+        raise ValueError(f"The gateway {gw_a} can't be used with this mask (it's the network or broadcast address).\n"
+                         "Check the mask and gateway against what the provider gave you.")
     return str(ip_a), prefix, str(gw_a)
 
 
@@ -130,16 +147,20 @@ class App(tk.Tk):
         ttk.Label(s1, text="Gateway address").grid(row=0, column=0, sticky="w", **pad)
         self.host = tk.StringVar(value=guess_lan_gateway())
         ttk.Entry(s1, textvariable=self.host, width=22).grid(row=0, column=1, sticky="w", **pad)
-        ttk.Label(s1, text="Password").grid(row=1, column=0, sticky="w", **pad)
+        ttk.Label(s1, text="Username").grid(row=1, column=0, sticky="w", **pad)
+        self.user = tk.StringVar(value="root")
+        ttk.Entry(s1, textvariable=self.user, width=22).grid(row=1, column=1, sticky="w", **pad)
+        ttk.Label(s1, text="Password").grid(row=2, column=0, sticky="w", **pad)
         self.pw = tk.StringVar()
         pw_entry = ttk.Entry(s1, textvariable=self.pw, show="•", width=22)
-        pw_entry.grid(row=1, column=1, sticky="w", **pad)
+        pw_entry.grid(row=2, column=1, sticky="w", **pad)
         pw_entry.bind("<Return>", lambda e: self.connect())
-        ttk.Label(s1, text="(username: root)", foreground="#777").grid(row=1, column=2, sticky="w")
+        ttk.Label(s1, text="(device SSH login from the UniFi controller)", foreground="#777").grid(
+            row=2, column=2, sticky="w")
         self.btn_connect = ttk.Button(s1, text="Connect", command=self.connect)
         self.btn_connect.grid(row=0, column=2, rowspan=1, sticky="e", **pad)
         self.conn_status = ttk.Label(s1, text="Not connected", foreground="#777")
-        self.conn_status.grid(row=2, column=0, columnspan=3, sticky="w", padx=10)
+        self.conn_status.grid(row=3, column=0, columnspan=3, sticky="w", padx=10)
 
         # Step 2 - new settings
         s2 = ttk.LabelFrame(root, text=" 2. New settings from the internet provider ", padding=8)
@@ -222,7 +243,10 @@ class App(tk.Tk):
 
     def set_busy(self, busy):
         self.busy = busy
-        (self.progress.start if busy else self.progress.stop)(12)
+        if busy:
+            self.progress.start(12)
+        else:
+            self.progress.stop()
         connected = self.client is not None
         st = "disabled" if busy else "normal"
         self.btn_connect.configure(state=st)
@@ -247,24 +271,26 @@ class App(tk.Tk):
     def connect(self):
         if self.busy or paramiko is None:
             return
-        host, pw = self.host.get().strip(), self.pw.get()
-        if not host or not pw:
-            messagebox.showwarning(APP_TITLE, "Fill in the gateway address and password.")
+        host, user, pw = self.host.get().strip(), self.user.get().strip(), self.pw.get()
+        if not host or not user or not pw:
+            messagebox.showwarning(APP_TITLE, "Fill in the gateway address, username and password.")
             return
         if self.client:
             self.client.close(); self.client = None
         self.set_banner("Connecting...", "info")
         self.write(f"Connecting to {host}...", "info")
-        self.run_bg(self._connect_worker, host, pw)
+        self.run_bg(self._connect_worker, host, user, pw)
 
-    def _connect_worker(self, host, pw):
+    def _connect_worker(self, host, user, pw):
         try:
             c = paramiko.SSHClient()
             # Gateways are reached on the local LAN and often get reset/replaced,
             # so the host key is accepted on first contact.
             c.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-            c.connect(host, username="root", password=pw, timeout=10,
+            c.connect(host, username=user, password=pw, timeout=10,
                       look_for_keys=False, allow_agent=False)
+            # Keep the session alive while the technician looks up the ISP details.
+            c.get_transport().set_keepalive(15)
             _, out, err = c.exec_command(LIST_PORTS_CMD, timeout=20)
             lines = out.read().decode(errors="replace").strip().splitlines()
             ports = []
@@ -273,8 +299,10 @@ class App(tk.Tk):
                 ports.append(parts)
             self.q.put(("connected", c, ports))
         except paramiko.AuthenticationException:
-            self.q.put(("error", "Wrong password.",
-                        "Ask the UniFi admin for the gateway's device SSH password."))
+            self.q.put(("error", "Login failed.",
+                        "Check the username and password. Ask the UniFi admin for the device SSH "
+                        "login (UniFi controller: Settings → Control Plane/System → Advanced → "
+                        "Device Authentication)."))
         except Exception as e:
             self.q.put(("error", "Couldn't reach the gateway.",
                         f"{e}\n\nCheck the cable, and that the address is right. "
@@ -321,6 +349,16 @@ class App(tk.Tk):
             messagebox.showwarning(APP_TITLE, "Pick the internet port.")
             return
         port, _, old_ips, _ = self.ports[idx]
+        transport = self.client.get_transport()
+        if transport is None or not transport.is_active():
+            self.client.close()
+            self.client = None
+            self.set_busy(False)
+            self.conn_status.configure(text="Connection lost", foreground="#b00020")
+            self.set_banner("The connection to the gateway was lost. Click Connect again.", "fail")
+            messagebox.showwarning(APP_TITLE, "The connection to the gateway was lost.\n\n"
+                                   "Click Connect again (the settings you typed are kept), then try again.")
+            return
         if not dry:
             ok = messagebox.askyesno(
                 APP_TITLE,
@@ -344,7 +382,7 @@ class App(tk.Tk):
         try:
             with open(resource_path(SCRIPT_NAME), "rb") as f:
                 script = f.read().replace(b"\r\n", b"\n")
-            cmd = "bash -s -- " + " ".join(_shq(a) for a in args)
+            cmd = "bash -s -- " + " ".join(shlex.quote(a) for a in args)
             chan = self.client.get_transport().open_session()
             chan.settimeout(90)
             chan.set_combine_stderr(True)
@@ -397,10 +435,6 @@ class App(tk.Tk):
         if self.client:
             self.client.close()
         self.destroy()
-
-
-def _shq(s: str) -> str:
-    return "'" + s.replace("'", "'\\''") + "'"
 
 
 if __name__ == "__main__":
