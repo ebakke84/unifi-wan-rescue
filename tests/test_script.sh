@@ -30,7 +30,7 @@ R
   printf 'default via 203.0.113.9 dev eth1 proto static metric 100 linkdown\ndefault via 198.51.100.1 dev eth2 proto static metric 200\n' >"$M/rt_default_main"
   printf 'default via 203.0.113.9 dev eth1 proto static metric 100 linkdown\nblackhole default metric 4278198272\n' >"$M/rt_default_201.eth1"
   printf 'default via 198.51.100.1 dev eth2 proto static metric 100\n' >"$M/rt_default_202.eth2"
-  printf '0:\tfrom all lookup local\n31000:\tfrom 203.0.113.10 lookup 201.eth1\n32000:\tfrom all fwmark 0x1a0000/0x7e0000 lookup 201.eth1\n32001:\tfrom all fwmark 0x1c0000/0x7e0000 lookup 202.eth2\n32002:\tfrom all lookup 201.eth10\n32766:\tfrom all lookup main\n' >"$M/rules"
+  printf '0:\tfrom all lookup local\n31000:\tfrom 198.51.100.2 lookup 202.eth2\n31000:\tfrom 203.0.113.10 lookup 201.eth1\n32000:\tfrom all fwmark 0x1a0000/0x7e0000 lookup 201.eth1\n32001:\tfrom all fwmark 0x1c0000/0x7e0000 lookup 202.eth2\n32002:\tfrom all lookup 201.eth10\n32766:\tfrom all lookup main\n' >"$M/rules"
   echo "203.0.113.10/29" >"$M/addr_eth1"; echo "198.51.100.2/30" >"$M/addr_eth2"; echo "192.168.1.1/24" >"$M/addr_br0"
   cat >"$M/nat" <<'R'
 -P POSTROUTING ACCEPT
@@ -85,6 +85,7 @@ EOF
 grep -q '^nameserver' "$UXG_RESCUE_ROOT/etc/resolv.conf" 2>/dev/null && exit 0; exit 2
 EOF
   printf '#!/bin/bash\necho "ping $*" >>"$MOCK/calls.log"; exit 0\n' >"$T/bin/ping"
+  printf '#!/bin/bash\n[ -f "$MOCK/ss" ] && cat "$MOCK/ss"; exit 0\n' >"$T/bin/ss"   # open SSH connections
   printf '#!/bin/bash\n[ "$1" = "-u" ] && echo 0 || /usr/bin/id "$@"\n' >"$T/bin/id"
   chmod +x "$T/bin/"*
   export MOCK="$M" UXG_RESCUE_ROOT="$T/root" UXG_RESCUE_LOG="$T/run.log" UXG_RESCUE_WAIT=0
@@ -107,7 +108,9 @@ has   "$C" "ip -4 route replace default via 203.0.113.17 dev eth1 onlink table m
 hasnt "$C" "table 202.eth2"                                                "202.eth2 not changed"
 hasnt "$C" "table 201.eth10"                                               "201.eth10 not changed"
 hasnt "$C" "table local"                                                   "local table not touched"
-has   "$C" "ip rule del priority 31000"                                    "old policy rule removed"
+has   "$C" "ip rule del from 203.0.113.10 lookup 201.eth1 priority 31000"  "old policy rule removed (exact rule)"
+hasnt "$C" "ip rule del from 198.51.100.2"                                 "other rule with same priority kept"
+hasnt "$C" "ip rule del priority"                                          "never deletes by priority alone"
 has   "$C" "ip rule add from 203.0.113.20 lookup 201.eth1 priority 31000"  "policy rule moved to new IP"
 has   "$C" "[-R] [UBIOS_POSTROUTING] [2]"                                  "SNAT rule replaced in place (position 2)"
 has   "$C" "[--to-source] [203.0.113.20]"                                  "SNAT now uses new IP"
@@ -130,6 +133,18 @@ echo "3) Refuses the port the SSH session runs over"
 setup; echo eth1 >"$M/route_get_dev"; export SSH_CONNECTION="192.168.1.50 50000 203.0.113.10 22"
 runit -i eth1 -a 203.0.113.20/29 -g 203.0.113.17 -y
 has   "$T/rc" "1" "stops"; has "$T/out.txt" "this SSH connection runs over eth1" "explains why"; hasnt "$M/calls.log" "addr flush" "nothing changed"
+cleanup
+
+echo "3b) Refuses the SSH port also under sudo (no SSH_CONNECTION; found with ss)"
+setup; echo eth1 >"$M/route_get_dev"; unset SSH_CONNECTION
+echo "0      0      [::ffff:203.0.113.10]:22      [::ffff:192.168.1.50]:50000" >"$M/ss"
+runit -i eth1 -a 203.0.113.20/29 -g 203.0.113.17 -y
+has   "$T/rc" "1" "stops"; has "$T/out.txt" "this SSH connection runs over eth1" "explains why"; hasnt "$M/calls.log" "addr flush" "nothing changed"
+cleanup
+setup; echo br0 >"$M/route_get_dev"
+echo "0      0      192.168.1.1:22      192.168.1.50:50000" >"$M/ss"
+runit -i eth1 -a 203.0.113.20/29 -g 203.0.113.17 -y
+has   "$T/rc" "0" "SSH over the LAN bridge does not block the WAN port"
 cleanup
 
 echo "4) Refuses a DHCP WAN, but not because of a DHCP client on eth10"

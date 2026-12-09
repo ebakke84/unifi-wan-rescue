@@ -100,5 +100,48 @@ class Ports(unittest.TestCase):
             self.assertEqual(g.app_version(), "dev")
 
 
+class RemoteCommand(unittest.TestCase):
+    """The command that starts the script on the gateway, run in a real bash against a
+    fake sudo that behaves like the real one (clears the environment, and with -S reads
+    exactly one password line from stdin)."""
+
+    FAKE_SUDO = """#!/bin/bash
+pw=0
+while [[ "$1" == -* ]]; do case "$1" in -S) pw=1;; -p) shift;; esac; shift; done
+[ "$pw" = 1 ] && IFS= read -r _line
+exec env -i PATH="$PATH" "$@"
+"""
+
+    def run_remote(self, sudo):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "sudo")
+            with open(p, "w") as f:
+                f.write(self.FAKE_SUDO)
+            os.chmod(p, 0o755)
+            cmd = g.build_remote_cmd(["-n", "-i", "eth1"], sudo)
+            stdin = ("S3cret-pw\n" if sudo == "pass" else "") + 'echo "conn=$SSH_CONNECTION args=$*"\n'
+            env = dict(os.environ, PATH=d + os.pathsep + os.environ["PATH"],
+                       SSH_CONNECTION="192.168.1.50 50000 192.168.1.1 22")
+            r = subprocess.run(["bash", "-c", cmd], input=stdin, capture_output=True, text=True, env=env)
+            return cmd, r.stdout + r.stderr
+
+    def test_root(self):
+        cmd, out = self.run_remote(None)
+        self.assertNotIn("sudo", cmd)
+        self.assertIn("conn=192.168.1.50 50000 192.168.1.1 22 args=-n -i eth1", out)
+
+    def test_sudo_without_password(self):
+        cmd, out = self.run_remote("nopass")
+        self.assertTrue(cmd.startswith("sudo -n "))
+        self.assertIn("conn=192.168.1.50 50000 192.168.1.1 22", out)   # survives sudo
+
+    def test_sudo_with_password(self):
+        cmd, out = self.run_remote("pass")
+        self.assertIn("sudo -k -S", cmd)                               # never uses a cached login
+        self.assertIn("conn=192.168.1.50 50000 192.168.1.1 22", out)   # survives sudo
+        self.assertNotIn("S3cret-pw", out)                              # password never reaches bash
+
+
 if __name__ == "__main__":
     unittest.main()
