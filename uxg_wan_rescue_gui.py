@@ -160,6 +160,26 @@ def run_cmd(client, cmd, stdin=None, timeout=20):
     return o.channel.recv_exit_status(), out
 
 
+def build_remote_cmd(args, sudo):
+    """The command that runs the script (sent on stdin) on the gateway.
+
+    sudo: None (logged in as root), "nopass" (sudo without password) or "pass" (sudo
+    with the password sent as the first stdin line).
+    - "-k" makes sudo ignore any cached login and ALWAYS read exactly one password line.
+      Without it, a cached login would leave the password line for bash to run, and
+      bash would print it in an error message.
+    - sudo normally drops SSH_CONNECTION, which the script uses to refuse the LAN port.
+      The login shell expands $SSH_CONNECTION before sudo runs, and env passes it on.
+    """
+    cmd = "bash -s -- " + " ".join(shlex.quote(a) for a in args)
+    keep_env = 'env "SSH_CONNECTION=${SSH_CONNECTION:-}" '
+    if sudo == "nopass":
+        return "sudo -n " + keep_env + cmd
+    if sudo == "pass":
+        return "sudo -k -S -p '' " + keep_env + cmd
+    return cmd
+
+
 def list_ports(client):
     """[(name, cable state, ips, "default" or "", "lan" or "")] for the gateway's ports."""
     _, out = run_cmd(client, LIST_PORTS_CMD)
@@ -372,9 +392,10 @@ class App(tk.Tk):
         """None if logged in as root, else how to get root with sudo."""
         if run_cmd(c, "id -u")[1].strip() == "0":
             return None
-        if run_cmd(c, "sudo -n true")[0] == 0:
+        # -k: ignore a cached sudo login, so we learn what sudo really requires
+        if run_cmd(c, "sudo -k -n true")[0] == 0:
             return "nopass"
-        if run_cmd(c, "sudo -S -p '' true", stdin=pw + "\n")[0] == 0:
+        if run_cmd(c, "sudo -k -S -p '' true", stdin=pw + "\n")[0] == 0:
             return "pass"
         raise NoAdminRights("The user is not root and can't use sudo. Log in as root "
                             "(UniFi controller: Device Authentication).")
@@ -417,6 +438,11 @@ class App(tk.Tk):
             self.set_banner("Pick the internet port yourself (not the LAN port), "
                             "then fill in the new settings.", "info")
         self.fields[0].focus_set()
+
+    def on_refresh_failed(self, msg):
+        self.set_busy(False)
+        self.write(f"[!] The IP change worked, but the port list couldn't be updated ({msg}). "
+                   "Click Connect to refresh it.", "warn")
 
     def on_ports(self, ports, keep):
         self.show_ports(ports, keep)
@@ -483,11 +509,7 @@ class App(tk.Tk):
         try:
             with open(resource_path(SCRIPT_NAME), "rb") as f:
                 script = f.read().replace(b"\r\n", b"\n")
-            cmd = "bash -s -- " + " ".join(shlex.quote(a) for a in args)
-            if self.sudo == "nopass":
-                cmd = "sudo -n " + cmd
-            elif self.sudo == "pass":
-                cmd = "sudo -S -p '' " + cmd
+            cmd = build_remote_cmd(args, self.sudo)
             chan = self.client.get_transport().open_session()
             chan.settimeout(180)  # the script prints progress at least every ~20 s
             chan.set_combine_stderr(True)
@@ -516,7 +538,8 @@ class App(tk.Tk):
         try:
             self.q.put(("ports", list_ports(self.client), keep))
         except Exception as e:
-            self.q.put(("error", "Couldn't update the port list.", str(e)))
+            # The IP change itself succeeded: don't turn the green result red.
+            self.q.put(("refresh_failed", str(e)))
 
     def on_line(self, line):
         line = re.sub(r"\x1b\[[0-9;]*m", "", line).rstrip()

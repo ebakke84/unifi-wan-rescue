@@ -15,6 +15,9 @@
 # Only for a WAN that already uses a fixed IP. A WAN on DHCP or PPPoE is refused:
 # the gateway manages those itself, and changing the type must be done in the controller.
 #
+# Run it as root, or with sudo. The port your SSH connection arrives on is always
+# refused (found from the open SSH connections, so this also works under sudo).
+#
 # Advanced (no questions): bash uxg-wan-rescue.sh -a 203.0.113.10/29 -g 203.0.113.9 [-i eth1] [-d 1.1.1.1] [-n] [-y]
 #   -a ip/prefix  -g gateway  -i WAN interface  -d DNS (comma separated)  -n dry run  -y no confirmation
 
@@ -83,24 +86,42 @@ detect_wan() {
   echo "$d"
 }
 
-# Prints why a port must NOT be touched (LAN bridge/switch member, or carries this SSH session)
+# Ports that carry an SSH connection to this gateway: where the client is reached, and
+# the port owning the address it connected to. Taken from SSH_CONNECTION and from the
+# open SSH connections (ss), because sudo usually removes SSH_CONNECTION.
+ssh_devs() {
+  local c="" s="" sp="22" line peer loc
+  [ -n "${SSH_CONNECTION:-}" ] && read -r c _ s sp <<<"$SSH_CONNECTION"
+  {
+    [ -n "$c" ] && echo "$c $s"
+    if command -v ss >/dev/null 2>&1; then
+      for port in $(printf '%s\n' 22 "$sp" | sort -u); do
+        ss -Hnt state established "( sport = :$port )" 2>/dev/null | while read -r line; do
+          loc=$(awk '{print $(NF-1)}' <<<"$line"); peer=$(awk '{print $NF}' <<<"$line")
+          echo "$(strip_addr "$peer") $(strip_addr "$loc")"
+        done
+      done
+    fi
+  } | while read -r c s; do
+    valid_ip "$c" && ip -4 route get "$c" 2>/dev/null | field dev
+    valid_ip "${s:-}" && ip -4 -o addr show 2>/dev/null | awk -v a="$s" '{split($4,x,"/"); if(x[1]==a){print $2; exit}}'
+  done | sort -u
+}
+# "[::ffff:192.168.1.50]:50000" or "192.168.1.50:50000" -> "192.168.1.50"
+strip_addr() { sed -E 's/^\[//; s/^::ffff://; s/\]?:[0-9]+$//' <<<"$1"; }
+
+# Prints why a port must NOT be touched (LAN bridge/switch member, or carries an SSH session)
 lan_reason() {
-  local ifc="$1" i m cdev sdev
+  local ifc="$1" i m
   for i in "$ifc" "${ifc%%.*}"; do
     if [ -e "$ROOT/sys/class/net/$i/master" ]; then
       m=$(basename "$(readlink -f "$ROOT/sys/class/net/$i/master")")
       echo "$i is part of $m (a LAN bridge/switch)"; return
     fi
   done
-  if [ -n "${SSH_CONNECTION:-}" ]; then
-    # SSH_CONNECTION = "<client ip> <client port> <gateway ip> <gateway port>"
-    local c s; read -r c _ s _ <<<"$SSH_CONNECTION"
-    cdev=$(ip -4 route get "$c" 2>/dev/null | field dev)
-    sdev=$(ip -4 -o addr show 2>/dev/null | awk -v a="$s" '{split($4,x,"/"); if(x[1]==a){print $2; exit}}')
-    for i in $cdev $sdev; do
-      [ "$i" = "$ifc" ] && { echo "this SSH connection runs over $ifc (that is the LAN side you are plugged into)"; return; }
-    done
-  fi
+  for i in $(ssh_devs); do
+    [ "$i" = "$ifc" ] && { echo "this SSH connection runs over $ifc (that is the LAN side you are plugged into)"; return; }
+  done
 }
 
 ere() { printf '%s' "$1" | sed 's/[.[\*^$()+?{|]/\\&/g'; }
@@ -259,7 +280,9 @@ say "Applying..."
 # Exact IPv4 match: 10.0.0.2 must not match 10.0.0.20 or 110.0.0.2
 has_ip()  { grep -Eq "(^|[^0-9.])$(ere "$1")([^0-9.]|\$)"; }
 swap_ip() { local r; r="$(ere "$1")"; sed -E "s/(^|[^0-9.])$r([^0-9.]|\$)/\1$2\2/g; s/(^|[^0-9.])$r([^0-9.]|\$)/\1$2\2/g"; }
-dns_ok()  { if command -v getent >/dev/null 2>&1; then getent ahosts ui.com >/dev/null 2>&1; else nslookup ui.com >/dev/null 2>&1; fi; }
+# Run with a time limit if "timeout" exists (a dead DNS server can otherwise hang for 30 s)
+limit()   { local s="$1"; shift; if command -v timeout >/dev/null 2>&1; then timeout "$s" "$@"; else "$@"; fi; }
+dns_ok()  { if command -v getent >/dev/null 2>&1; then limit 5 getent ahosts ui.com >/dev/null 2>&1; else limit 5 nslookup ui.com >/dev/null 2>&1; fi; }
 # Does table name $1 belong to interface $2? (e.g. "201.eth1" -> eth1, not eth10)
 tbl_for_if() { awk -v t="$1" -v w="$2" 'BEGIN{n=length(w); l=length(t); s=substr(t,l-n+1);
                if (s==w && (l==n || substr(t,l-n,1) ~ /[^A-Za-z0-9]/)) exit 0; exit 1}'; }
@@ -280,6 +303,7 @@ add_ns() {
 #    kernel drop the routes that tell us which tables to fix.
 RULES=""
 for old in $OLDIPS; do
+  [ "$old" = "$NEWIP" ] && continue
   RULES+=$(ip rule show 2>/dev/null | awk -v o="$old" '{p=$0; sub(/:.*/,"",p); r=$0; sub(/^[0-9]+:[ \t]*/,"",r); sub(/[ \t]+$/,"",r);
            k="from " o " "; if (substr(r,1,length(k))==k) print p "|" r}')$'\n'
 done
@@ -321,7 +345,8 @@ done
 while IFS='|' read -r prio rule; do
   [ -n "$prio" ] || continue
   if [[ "$rule" =~ ^from\ ([0-9.]+)\ lookup\ ([^ ]+)$ ]]; then
-    run ip rule del priority "$prio"
+    # Delete exactly this rule: several rules can share a priority
+    run ip rule del from "${BASH_REMATCH[1]}" lookup "${BASH_REMATCH[2]}" priority "$prio"
     run ip rule add from "$NEWIP" lookup "${BASH_REMATCH[2]}" priority "$prio"
   else
     warn "Policy rule not changed (unknown form): $prio: $rule"
@@ -374,7 +399,7 @@ else bad "No internet through $WAN"; F=1; fi
 if dns_ok; then ok "Name lookup (DNS) works"; else bad "Name lookup (DNS) does not work"; F=1; fi
 # Check again after a while: if the gateway's own service put the old settings back, say so.
 pause 10
-if ip -4 addr show dev "$WAN" | grep -q "inet $ADDR"; then ok "New IP is still set on $WAN"
+if ip -4 addr show dev "$WAN" | grep -Fq "inet $ADDR "; then ok "New IP is still set on $WAN"
 else bad "The new IP is gone from $WAN: the gateway put its old settings back"; F=1; fi
 
 # Controller contact (information only: it can take a minute or two)

@@ -10,6 +10,9 @@ gateway before anything is sent, offers a test run, and shows clear OK/FAIL resu
 **Download:** the latest version is always under **Releases** (right-hand side of the
 repo page): `UniFi-WAN-Rescue.exe` for Windows, `UniFi-WAN-Rescue-macOS.zip` for Mac.
 
+**For support staff:** step-by-step guide in Norwegian:
+[docs/BRUKERVEILEDNING.md](docs/BRUKERVEILEDNING.md).
+
 ## Use
 
 1. Ask the UniFi admin to enter the new WAN IP in the controller first.
@@ -17,7 +20,8 @@ repo page): `UniFi-WAN-Rescue.exe` for Windows, `UniFi-WAN-Rescue-macOS.zip` for
 3. Open the app. The gateway address is filled in for you. Enter the device SSH
    **username** (pre-filled with `root`) and **password**, and click **Connect**.
    The login is set in the UniFi controller under Settings → Control Plane/System →
-   Advanced → Device Authentication. A user other than root needs sudo rights.
+   Advanced → Device Authentication. A user other than root needs sudo rights
+   (with or without a password; the app detects which).
 4. Check the internet port. The current one is marked; if it can't be detected, the
    list is left empty and you pick it yourself. LAN ports (where the laptop is
    connected) are marked and can't be chosen. Then fill in the new IP, subnet mask
@@ -93,7 +97,8 @@ for macOS, and a code-signing certificate for Windows.
 
 ### Automatic (GitHub Actions)
 
-Every build first runs the tests (see *Tests*); if they fail, nothing is built.
+The tests (see *Tests*) run on every push to `main` and on pull requests. The apps are
+built only for a release tag or a manual run, and only if the tests pass.
 
 Push this folder to a GitHub repo. Then either:
 - run the **Build apps** workflow by hand (Actions tab → Build apps → Run workflow), and
@@ -125,7 +130,9 @@ python -m unittest discover -s tests -v      # the app's checks (no display need
 The script test fakes `ip`, `iptables`, `pgrep` and friends, so it needs no root and
 changes nothing. It covers dual WAN, NAT rules (exact IP match, order kept, comments
 never executed), policy rules, `linkdown` routes, an empty `resolv.conf` behind a
-symlink, and that LAN, DHCP and PPPoE ports are refused.
+symlink, policy rules sharing a priority, and that LAN, DHCP and PPPoE ports and the
+SSH port (also under sudo) are refused. The app tests also run the sudo command in a
+real shell against a fake sudo, to check that the password never reaches the script.
 
 ## Notes
 
@@ -137,6 +144,13 @@ symlink, and that LAN, DHCP and PPPoE ports are refused.
 - An existing VLAN-tagged WAN (e.g. `eth2.102`) can be changed, but the tool can't
   create a VLAN or change its ID.
 - The port the laptop is connected through, and ports in a LAN bridge, are refused,
-  so the tool can't cut its own connection.
+  so the tool can't cut its own connection. The SSH port is found from the open SSH
+  connections (`ss`) as well as `SSH_CONNECTION`, so this also works when the script
+  is run by hand with `sudo` (which normally removes `SSH_CONNECTION`).
+- With sudo and a password, the app runs `sudo -k -S`: sudo always reads the password
+  line itself, so it can never be passed on to the script.
+- NAT rules are changed with `xargs`, which never runs code from rule text. A rule
+  comment containing an escaped quote (`\"`) can't be parsed that way; that one rule is
+  then left unchanged and a warning is shown.
 - The change is temporary until the controller provisions the gateway with the same
   settings. A reboot before that brings back the old settings.
