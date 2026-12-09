@@ -9,7 +9,22 @@ permissions:
   contents: write   # trengs for å legge byggene i releasen
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Shell script checks
+        run: |
+          shellcheck -S error uxg-wan-rescue.sh tests/test_script.sh
+          bash tests/test_script.sh
+      - name: App unit tests
+        run: python -m unittest discover -s tests -v
+
   build:
+    needs: test    # ingen bygg hvis testene feiler
     strategy:
       fail-fast: false   # ett bygg som feiler, stopper ikke det andre
       matrix:
@@ -26,12 +41,20 @@ jobs:
           python-version: "3.12"
       - run: pip install -r requirements.txt pyinstaller
 
+      - name: Version number (shown in the app's title bar)
+        shell: bash
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then echo "$GITHUB_REF_NAME" > version.txt
+          else echo "dev-${GITHUB_SHA::7}" > version.txt; fi
+          cat version.txt
+
       - name: Build (Windows)
         if: runner.os == 'Windows'
         run: >
           pyinstaller --noconfirm --onefile --windowed
           --name "UniFi WAN Rescue"
           --add-data "uxg-wan-rescue.sh;."
+          --add-data "version.txt;."
           uxg_wan_rescue_gui.py
 
       - name: Rename (Windows)
@@ -44,8 +67,9 @@ jobs:
         run: |
           pyinstaller --noconfirm --windowed \
             --name "UniFi WAN Rescue" \
-            --osx-bundle-identifier no.example.unifiwanrescue \
+            --osx-bundle-identifier no.ebakke84.unifiwanrescue \
             --add-data "uxg-wan-rescue.sh:." \
+            --add-data "version.txt:." \
             uxg_wan_rescue_gui.py
           cd dist && ditto -c -k --keepParent "UniFi WAN Rescue.app" "UniFi-WAN-Rescue-macOS.zip"
 
