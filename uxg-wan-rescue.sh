@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# uxg-wan-rescue.sh - change the public (WAN) IP on a UniFi UXG gateway
+# uxg-wan-rescue.sh - change the fixed (static) public WAN IP on a UniFi UXG gateway
 # when it is offline and can't reach its controller. No factory reset needed.
 #
 # EASY WAY: just run it and answer the questions:
@@ -12,13 +12,25 @@
 #   3. The controller sends the gateway the new settings, and they are kept.
 #   If the gateway restarts before step 3, the old settings come back.
 #
+# Only for a WAN that already uses a fixed IP. A WAN on DHCP or PPPoE is refused:
+# the gateway manages those itself, and changing the type must be done in the controller.
+#
 # Advanced (no questions): bash uxg-wan-rescue.sh -a 203.0.113.10/29 -g 203.0.113.9 [-i eth1] [-d 1.1.1.1] [-n] [-y]
 #   -a ip/prefix  -g gateway  -i WAN interface  -d DNS (comma separated)  -n dry run  -y no confirmation
 
 set -uo pipefail
 
+# Non-login SSH sessions may lack the sbin directories. Append (not prepend) them,
+# so nothing already on PATH is overridden.
+export PATH="${PATH:-/usr/bin:/bin}:/usr/local/sbin:/usr/sbin:/sbin"
+
+# Test hook: lets the test suite point the script at a fake /sys, /proc, /etc and /run.
+# Empty on a real gateway.
+ROOT="${UXG_RESCUE_ROOT:-}"
+
 WAN=""; ADDR=""; GW=""; DNS="1.1.1.1,8.8.8.8"; DRY=0; YES=0
-LOG="/tmp/uxg-wan-rescue.$(date +%Y%m%d-%H%M%S).log"
+LOG="${UXG_RESCUE_LOG:-/tmp/uxg-wan-rescue.$(date +%Y%m%d-%H%M%S).log}"
+WAIT="${UXG_RESCUE_WAIT:-1}"   # test hook: 0 skips the waits
 
 # ---------- Display helpers ----------
 if [ -t 1 ]; then G=$'\e[32m'; R=$'\e[31m'; Y=$'\e[33m'; B=$'\e[1m'; N=$'\e[0m'; else G=""; R=""; Y=""; B=""; N=""; fi
@@ -27,11 +39,23 @@ ok()   { echo "  ${G}[OK]${N}   $*"; }
 bad()  { echo "  ${R}[FAIL]${N} $*"; }
 warn() { echo "  ${Y}[!]${N}    $*"; }
 die()  { echo; echo "${R}${B}Stopped:${N} $*" >&2; echo "Nothing more was changed." >&2; exit 1; }
-run()  { if [ "$DRY" -eq 1 ]; then echo "  [test] $*"; else echo "+ $*" >>"$LOG"; eval "$@"; fi; }
+pause() { [ "$WAIT" = "1" ] && sleep "$1"; return 0; }
 ask()  { local p="$1" d="${2:-}" a; if [ -n "$d" ]; then read -r -p "$p [$d]: " a; echo "${a:-$d}"; else read -r -p "$p: " a; echo "$a"; fi; }
 
-ipv4_re='^([0-9]{1,3}\.){3}[0-9]{1,3}$'
-valid_ip() { [[ "$1" =~ $ipv4_re ]] || return 1; local IFS=.; for o in $1; do [ "$o" -le 255 ] || return 1; done; }
+# Run a command WITHOUT eval (arguments are passed as-is, never interpreted by the shell).
+# Output and errors go to the log; a failure is also shown.
+run() {
+  if [ "$DRY" -eq 1 ]; then echo "  [test] $*"; return 0; fi
+  local out rc
+  out=$("$@" 2>&1); rc=$?
+  { echo "+ $*"; [ -n "$out" ] && echo "$out"; [ "$rc" -ne 0 ] && echo "  (exit code $rc)"; } >>"$LOG"
+  [ "$rc" -ne 0 ] && warn "Command failed: $*${out:+ ($out)}"
+  return "$rc"
+}
+
+# One octet 0-255 without leading zeros (010 would be read as octal by some tools)
+OCT='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+valid_ip() { [[ "$1" =~ ^$OCT\.$OCT\.$OCT\.$OCT$ ]]; }
 
 # Convert 255.255.255.248 -> 29 (or pass through "29" / "/29")
 mask_to_prefix() {
@@ -48,16 +72,88 @@ mask_to_prefix() {
   [ "$bits" -ge 8 ] && echo "$bits"
 }
 
+# Value after a keyword in a line of "ip" output, e.g. field dev <<< "default via x dev eth1"
+field() { awk -v k="$1" '{for(i=1;i<NF;i++) if($i==k){print $(i+1); exit}}'; }
+
+# The current internet port: main-table default route with the lowest metric (same rule as the app)
+detect_wan() {
+  local d
+  d=$(ip -4 route show default 2>/dev/null | awk '{m=0; for(i=1;i<=NF;i++){if($i=="dev")d=$(i+1); if($i=="metric")m=$(i+1)} print m, d}' | sort -n | awk 'NR==1{print $2}')
+  [ -n "$d" ] || d=$(ip -4 route show table all 2>/dev/null | awk '/^default/' | field dev)
+  echo "$d"
+}
+
+# Prints why a port must NOT be touched (LAN bridge/switch member, or carries this SSH session)
+lan_reason() {
+  local ifc="$1" i m cdev sdev
+  for i in "$ifc" "${ifc%%.*}"; do
+    if [ -e "$ROOT/sys/class/net/$i/master" ]; then
+      m=$(basename "$(readlink -f "$ROOT/sys/class/net/$i/master")")
+      echo "$i is part of $m (a LAN bridge/switch)"; return
+    fi
+  done
+  if [ -n "${SSH_CONNECTION:-}" ]; then
+    # SSH_CONNECTION = "<client ip> <client port> <gateway ip> <gateway port>"
+    local c s; read -r c _ s _ <<<"$SSH_CONNECTION"
+    cdev=$(ip -4 route get "$c" 2>/dev/null | field dev)
+    sdev=$(ip -4 -o addr show 2>/dev/null | awk -v a="$s" '{split($4,x,"/"); if(x[1]==a){print $2; exit}}')
+    for i in $cdev $sdev; do
+      [ "$i" = "$ifc" ] && { echo "this SSH connection runs over $ifc (that is the LAN side you are plugged into)"; return; }
+    done
+  fi
+}
+
+ere() { printf '%s' "$1" | sed 's/[.[\*^$()+?{|]/\\&/g'; }
+
+# PIDs of an IPv4 DHCP client on this exact port (eth1 must not match eth10 or eth1.100)
+wan_dhcp_pids() {
+  local p w
+  for p in $(pgrep -x udhcpc 2>/dev/null; pgrep -x dhclient 2>/dev/null); do
+    w=$(tr '\0' '\n' <"$ROOT/proc/$p/cmdline" 2>/dev/null) || continue
+    grep -qx -- '-6' <<<"$w" && continue
+    grep -qxE -- "(-i)?$(ere "$1")" <<<"$w" && echo "$p"
+  done
+}
+
+# PIDs of a PPPoE session (pppd) running over this exact port
+wan_ppp_pids() {
+  local p w peer
+  for p in $(pgrep -x pppd 2>/dev/null); do
+    w=$(tr '\0' '\n' <"$ROOT/proc/$p/cmdline" 2>/dev/null) || continue
+    peer=$(awk 'prev=="call"||prev=="file"{print; exit} {prev=$0}' <<<"$w")
+    [ -n "$peer" ] && [ ! -f "$ROOT$peer" ] && peer="/etc/ppp/peers/$peer"
+    if grep -qxE -- "(nic-)?$(ere "$1")" <<<"$w" || { [ -n "$peer" ] && [ -f "$ROOT$peer" ] && grep -qwE -- "(nic-)?$(ere "$1")" "$ROOT$peer"; }; then
+      echo "$p"
+    fi
+  done
+}
+
+# Stop if this port is not a fixed-IP WAN that is safe to change
+check_port() {
+  local why
+  case "$1" in
+    br*|switch*) echo "'$1' is a LAN bridge, not the internet port." ; return 1 ;;
+    ppp*) echo "the internet connection uses PPPoE ($1). This tool only changes a fixed IP; switching type must be done in the UniFi controller."; return 1 ;;
+  esac
+  ip link show "$1" >/dev/null 2>&1 || { echo "port '$1' does not exist."; return 1; }
+  why=$(lan_reason "$1"); [ -n "$why" ] && { echo "$why. Changing it would cut the connection to the gateway."; return 1; }
+  [ -n "$(wan_dhcp_pids "$1")" ] && { echo "port $1 gets its IP automatically (DHCP). It does not need a new fixed IP: it picks up an address by itself when the line works. To switch it to a fixed IP, change it in the UniFi controller."; return 1; }
+  [ -n "$(wan_ppp_pids "$1")" ] && { echo "port $1 uses PPPoE. This tool only changes a fixed IP; switching type must be done in the UniFi controller."; return 1; }
+  return 0
+}
+
 # ---------- Parse options (advanced mode) ----------
 while getopts "i:a:g:d:nyh" o; do
   case "$o" in
     i) WAN="$OPTARG" ;; a) ADDR="$OPTARG" ;; g) GW="$OPTARG" ;;
     d) DNS="$OPTARG" ;; n) DRY=1 ;; y) YES=1 ;;
-    *) sed -n '2,18p' "$0"; exit 0 ;;
+    *) sed -n '2,20p' "$0"; exit 0 ;;
   esac
 done
 
-[ "$(id -u)" -eq 0 ] || die "this must be run as root. Log in with: ssh root@<gateway-ip>"
+for d in ${DNS//,/ }; do valid_ip "$d" || die "bad DNS server: $d"; done
+
+[ "$(id -u)" -eq 0 ] || die "this must be run as root (log in as root, or run it with sudo)."
 
 # ---------- Wizard ----------
 INTERACTIVE=0
@@ -68,7 +164,7 @@ if [ "$INTERACTIVE" -eq 1 ]; then
   clear 2>/dev/null
   say "${B}=== UniFi gateway: change public IP ===${N}"
   say
-  say "This changes the internet (WAN) IP address on this gateway, so it can"
+  say "This changes the fixed internet (WAN) IP address on this gateway, so it can"
   say "get back online. You need the new details from the internet provider:"
   say "  - the new IP address"
   say "  - the subnet mask (e.g. 255.255.255.248) or prefix (e.g. /29)"
@@ -79,7 +175,7 @@ if [ "$INTERACTIVE" -eq 1 ]; then
 fi
 
 # Step 1: which port is the internet port?
-DETECTED=$(ip -4 route show table all 2>/dev/null | awk '/^default/ {for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+DETECTED=$(detect_wan)
 
 if [ -z "$WAN" ] && [ "$INTERACTIVE" -eq 1 ]; then
   say "${B}Step 1 of 4: internet port${N}"
@@ -87,23 +183,30 @@ if [ -z "$WAN" ] && [ "$INTERACTIVE" -eq 1 ]; then
   [ "${#IFACES[@]}" -gt 0 ] || die "couldn't find any network ports."
   i=1; DEFNUM=""
   for ifc in "${IFACES[@]}"; do
-    st=$(cat "/sys/class/net/$ifc/operstate" 2>/dev/null)
+    st=$(cat "$ROOT/sys/class/net/$ifc/operstate" 2>/dev/null)
     ips=$(ip -4 -o addr show dev "$ifc" 2>/dev/null | awk '{print $4}' | paste -sd, -)
-    mark=""; [ "$ifc" = "$DETECTED" ] && { mark="  <-- current internet port"; DEFNUM=$i; }
+    mark=""
+    [ -n "$(lan_reason "$ifc")" ] && mark="  (LAN - can't be used)"
+    [ "$ifc" = "$DETECTED" ] && { mark="  <-- current internet port"; DEFNUM=$i; }
     printf "  %d) %-10s cable:%-5s IP: %s%s\n" "$i" "$ifc" "${st:-?}" "${ips:--}" "$mark"
     i=$((i+1))
   done
+  [ -z "$DEFNUM" ] && warn "Couldn't detect the internet port. Pick it yourself, and make sure it is NOT the LAN port."
   while :; do
     n=$(ask "Pick the internet port (number)" "$DEFNUM")
-    if [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -ge 1 ] && [ "$n" -le "${#IFACES[@]}" ]; then WAN="${IFACES[$((n-1))]}"; break; fi
-    warn "Type one of the numbers in the list."
+    if [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -ge 1 ] && [ "$n" -le "${#IFACES[@]}" ]; then
+      WAN="${IFACES[$((n-1))]}"
+      why=$(check_port "$WAN") && break
+      warn "$why"; WAN=""
+    else
+      warn "Type one of the numbers in the list."
+    fi
   done
   say
 elif [ -z "$WAN" ]; then
   WAN="$DETECTED"; [ -n "$WAN" ] || die "couldn't work out the internet port. Give it with -i (e.g. -i eth1)."
 fi
-ip link show "$WAN" >/dev/null 2>&1 || die "port '$WAN' does not exist."
-case "$WAN" in br*|switch*) die "'$WAN' is a LAN port, not the internet port." ;; esac
+why=$(check_port "$WAN") || die "$why"
 
 # Steps 2-4: address, mask, gateway
 if [ "$INTERACTIVE" -eq 1 ]; then
@@ -122,11 +225,13 @@ else
   [ "$ADDR" != "$NEWIP" ] && [ -n "$PREFIX" ] || die "-a needs a prefix, e.g. 203.0.113.10/29"
   valid_ip "$NEWIP" || die "bad IP address: $NEWIP"
   valid_ip "$GW" || die "bad gateway: $GW"
+  [ "$GW" != "$NEWIP" ] || die "the gateway can't be the same as the new IP."
   ADDR="$NEWIP/$PREFIX"
 fi
 
 OLDCIDRS=$(ip -4 -o addr show dev "$WAN" | awk '{print $4}' | paste -sd' ' -)
 OLDIPS=$(for c in $OLDCIDRS; do echo "${c%/*}"; done)
+RESOLV=$(readlink -f "$ROOT/etc/resolv.conf" 2>/dev/null || echo "$ROOT/etc/resolv.conf")
 
 # Back up the current state
 {
@@ -134,7 +239,7 @@ OLDIPS=$(for c in $OLDCIDRS; do echo "${c%/*}"; done)
   echo "### routes"; ip -4 route show table all | grep -E "dev $WAN|^default"
   echo "### rules"; ip rule show
   echo "### nat"; iptables -t nat -S 2>/dev/null
-  echo "### resolv.conf"; cat /etc/resolv.conf
+  echo "### resolv.conf ($RESOLV)"; cat "$RESOLV" 2>/dev/null
 } >"$LOG" 2>&1
 
 say "${B}Please check:${N}"
@@ -152,16 +257,32 @@ say "Applying..."
 
 # ---------- helpers for the apply phase ----------
 # Exact IPv4 match: 10.0.0.2 must not match 10.0.0.20 or 110.0.0.2
-ip_re()     { printf '%s' "$1" | sed 's/\./\\./g'; }
-has_ip()    { grep -Eq "(^|[^0-9.])$(ip_re "$1")([^0-9.]|\$)"; }
-swap_ip()   { local r; r="$(ip_re "$1")"; sed -E "s/(^|[^0-9.])$r([^0-9.]|\$)/\1$2\2/g; s/(^|[^0-9.])$r([^0-9.]|\$)/\1$2\2/g"; }
-dns_ok()    { if command -v getent >/dev/null 2>&1; then getent ahosts ui.com >/dev/null 2>&1; else nslookup ui.com >/dev/null 2>&1; fi; }
+has_ip()  { grep -Eq "(^|[^0-9.])$(ere "$1")([^0-9.]|\$)"; }
+swap_ip() { local r; r="$(ere "$1")"; sed -E "s/(^|[^0-9.])$r([^0-9.]|\$)/\1$2\2/g; s/(^|[^0-9.])$r([^0-9.]|\$)/\1$2\2/g"; }
+dns_ok()  { if command -v getent >/dev/null 2>&1; then getent ahosts ui.com >/dev/null 2>&1; else nslookup ui.com >/dev/null 2>&1; fi; }
 # Does table name $1 belong to interface $2? (e.g. "201.eth1" -> eth1, not eth10)
 tbl_for_if() { awk -v t="$1" -v w="$2" 'BEGIN{n=length(w); l=length(t); s=substr(t,l-n+1);
                if (s==w && (l==n || substr(t,l-n,1) ~ /[^A-Za-z0-9]/)) exit 0; exit 1}'; }
+# Replace NAT rule number $2 in chain $1 with the rule text in $3.
+# xargs splits the text like iptables-save quotes it, but never runs $(...) or `...` in it.
+nat_replace() { printf '%s\n' "$3" | xargs iptables -t nat -R "$1" "$2"; }
+# Put "nameserver $2" first in file $1. Works on an empty or missing file, and keeps a symlink.
+add_ns() {
+  local f="$1" tmp rc
+  grep -qx "nameserver $2" "$f" 2>/dev/null && return 0
+  tmp=$(mktemp) || return 1
+  { echo "nameserver $2"; cat "$f" 2>/dev/null; } >"$tmp" && cat "$tmp" >"$f"; rc=$?
+  rm -f "$tmp"; return "$rc"
+}
 
-# 0. Find the routing tables this WAN uses BEFORE the old address is removed:
-#    removing it can make the kernel drop the routes that tell us which tables to fix.
+# 1. Policy rules that name the old IP ("from <old ip> lookup <table>"), and the tables
+#    this WAN uses. All found BEFORE the old address is removed: removing it can make the
+#    kernel drop the routes that tell us which tables to fix.
+RULES=""
+for old in $OLDIPS; do
+  RULES+=$(ip rule show 2>/dev/null | awk -v o="$old" '{p=$0; sub(/:.*/,"",p); r=$0; sub(/^[0-9]+:[ \t]*/,"",r); sub(/[ \t]+$/,"",r);
+           k="from " o " "; if (substr(r,1,length(k))==k) print p "|" r}')$'\n'
+done
 TABLES=$( {
   ip -4 route show table all 2>/dev/null | awk -v w="$WAN" '
     { dev=""; tbl="main";
@@ -170,42 +291,44 @@ TABLES=$( {
   for t in $(ip rule show 2>/dev/null | grep -oE 'lookup [^ ]+' | awk '{print $2}' | sort -u); do
     tbl_for_if "$t" "$WAN" && echo "$t"
   done
+  printf '%s' "$RULES" | sed -n 's/.*lookup \([^ ]*\).*/\1/p'
   echo main
-} | grep -v '^$' | sort -u )
+} | grep -v '^$' | grep -vx local | sort -u )
 
-# 1. Stop any DHCP client and any PPPoE session on this WAN
-for p in $(pgrep -f "udhcpc.*$WAN|dhclient.*$WAN" 2>/dev/null); do run "kill $p"; done
-PPP_IFS=""
-for p in $(pgrep -x pppd 2>/dev/null); do
-  cmd=$(tr '\0' ' ' </proc/$p/cmdline 2>/dev/null)
-  peer=$(echo "$cmd" | awk '{for(i=1;i<NF;i++) if($i=="call"||$i=="file"){print $(i+1); exit}}')
-  [ -n "$peer" ] && [ ! -f "$peer" ] && peer="/etc/ppp/peers/$peer"
-  if echo " $cmd " | grep -qE "[ =]$WAN[ ]" || { [ -f "$peer" ] && grep -qwE "(nic-)?$WAN" "$peer"; }; then
-    for pf in /var/run/ppp*.pid /run/ppp*.pid; do
-      [ -f "$pf" ] && [ "$(head -1 "$pf")" = "$p" ] && PPP_IFS="$PPP_IFS $(basename "$pf" .pid)"
-    done
-    warn "Stopping the old PPPoE session on $WAN (pppd $p)"
-    run "kill $p"
-  fi
+# 2. Remove the old default routes on this WAN (only this port, exact match).
+#    Built from the route's own fields, so flags like "linkdown" can't break the command.
+for t in $TABLES; do
+  while read -r r; do
+    [ -n "$r" ] || continue
+    [ "$(field dev <<<"$r")" = "$WAN" ] || continue
+    via=$(field via <<<"$r"); met=$(field metric <<<"$r")
+    run ip -4 route del default ${via:+via "$via"} dev "$WAN" ${met:+metric "$met"} table "$t"
+  done < <(ip -4 route show default table "$t" 2>/dev/null)
 done
 
-# 2. New address
-run "ip -4 addr flush dev $WAN"
-run "ip link set dev $WAN up"
-run "ip -4 addr add $ADDR dev $WAN"
+# 3. New address
+run ip -4 addr flush dev "$WAN"
+run ip link set dev "$WAN" up
+run ip -4 addr add "$ADDR" dev "$WAN"
 
-# 3. Default routes in every table this WAN uses (UniFi uses per-WAN tables as well as main).
-#    Old defaults on this WAN (or its PPPoE link) are removed first, so they can't win on metric.
+# 4. New default route in every table this WAN uses (UniFi uses per-WAN tables as well as main).
 #    "onlink" lets this work for /32 addresses where the gateway is outside the subnet.
 for t in $TABLES; do
-  ip -4 route show default table "$t" 2>/dev/null | while read -r r; do
-    d=$(echo "$r" | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
-    case " $WAN $PPP_IFS " in *" $d "*) run "ip -4 route del $r table $t" ;; esac
-  done
-  run "ip -4 route replace default via $GW dev $WAN onlink table $t"
+  run ip -4 route replace default via "$GW" dev "$WAN" onlink table "$t"
 done
 
-# 4. NAT rules that name the old IP: replaced IN PLACE (iptables -R), so rule order is kept.
+# 5. Policy rules "from <old ip> lookup X" -> "from <new ip> lookup X", same priority
+while IFS='|' read -r prio rule; do
+  [ -n "$prio" ] || continue
+  if [[ "$rule" =~ ^from\ ([0-9.]+)\ lookup\ ([^ ]+)$ ]]; then
+    run ip rule del priority "$prio"
+    run ip rule add from "$NEWIP" lookup "${BASH_REMATCH[2]}" priority "$prio"
+  else
+    warn "Policy rule not changed (unknown form): $prio: $rule"
+  fi
+done <<<"$RULES"
+
+# 6. NAT rules that name the old IP: replaced IN PLACE (iptables -R), so rule order is kept.
 #    Exact match only, so other public IPs in the same range are left alone.
 for old in $OLDIPS; do
   [ "$old" = "$NEWIP" ] && continue
@@ -214,45 +337,64 @@ for old in $OLDIPS; do
     while read -r rule; do
       n=$((n+1))
       printf '%s\n' "$rule" | has_ip "$old" || continue
-      spec="${rule#-A $chain }"
-      run "iptables -t nat -R $chain $n $(printf '%s\n' "$spec" | swap_ip "$old" "$NEWIP")"
+      spec=$(printf '%s\n' "${rule#-A "$chain" }" | swap_ip "$old" "$NEWIP")
+      if [ "$DRY" -eq 1 ]; then echo "  [test] iptables -t nat -R $chain $n $spec"
+      else run nat_replace "$chain" "$n" "$spec"; fi
     done < <(iptables -t nat -S "$chain" 2>/dev/null | grep '^-A')
   done
 done
 
-# 5. Temporary DNS (edits the real file if /etc/resolv.conf is a symlink, so the link is kept)
-RESOLV=$(readlink -f /etc/resolv.conf 2>/dev/null || echo /etc/resolv.conf)
+# 7. Forget open connections that used the old IP (only those; the LAN/SSH side is untouched)
+if command -v conntrack >/dev/null 2>&1; then
+  for old in $OLDIPS; do
+    [ "$old" = "$NEWIP" ] && continue
+    if [ "$DRY" -eq 1 ]; then echo "  [test] conntrack -D --orig-src $old ; conntrack -D --reply-dst $old"
+    else conntrack -D --orig-src "$old" >/dev/null 2>&1; conntrack -D --reply-dst "$old" >/dev/null 2>&1; fi
+  done
+fi
+
+# 8. Temporary DNS (only if names don't resolve). Added in the order given.
 if [ "$DRY" -eq 1 ] || ! dns_ok; then
-  for d in ${DNS//,/ }; do
-    run "grep -q '^nameserver $d\$' '$RESOLV' || sed -i '1i nameserver $d' '$RESOLV'"
+  for d in $(printf '%s\n' ${DNS//,/ } | tac); do
+    run add_ns "$RESOLV" "$d"
   done
 fi
 
 [ "$DRY" -eq 1 ] && { say; say "Test run only. Nothing was changed."; exit 0; }
 
-# 6. Verify
+# ---------- Verify ----------
 say
-say "Testing the connection (wait about 10 seconds)..."
-sleep 5
-F=0; GWFAIL=0
-if ip -4 addr show dev "$WAN" | grep -q "inet $ADDR"; then ok "New IP is set on $WAN"; else bad "New IP is not on $WAN (the gateway may have put the old one back)"; F=1; fi
-if ping -c 3 -W 2 -I "$WAN" "$GW" >/dev/null 2>&1; then ok "Provider gateway answers"; else bad "Provider gateway does not answer"; F=1; GWFAIL=1; fi
-if ping -c 3 -W 2 1.1.1.1 >/dev/null 2>&1; then ok "Internet works"; else bad "No internet"; F=1; fi
+say "Testing the connection (about 20 seconds)..."
+pause 5
+F=0; GWFAIL=0; NET=0
+if ping -c 3 -W 2 -I "$WAN" "$GW" >/dev/null 2>&1; then ok "Provider gateway answers"
+else warn "Provider gateway does not answer ping (some providers block this)"; GWFAIL=1; fi
+if ping -c 3 -W 2 -I "$WAN" 1.1.1.1 >/dev/null 2>&1; then ok "Internet works through $WAN"; NET=1
+else bad "No internet through $WAN"; F=1; fi
 if dns_ok; then ok "Name lookup (DNS) works"; else bad "Name lookup (DNS) does not work"; F=1; fi
+# Check again after a while: if the gateway's own service put the old settings back, say so.
+pause 10
+if ip -4 addr show dev "$WAN" | grep -q "inet $ADDR"; then ok "New IP is still set on $WAN"
+else bad "The new IP is gone from $WAN: the gateway put its old settings back"; F=1; fi
 
-# 7. Controller contact (information only: it can take a minute or two)
-if [ "$F" -eq 0 ] && command -v mca-cli-op >/dev/null 2>&1; then
-  say "Checking contact with the UniFi controller (up to 60 seconds)..."
-  CS=""
-  for _ in 1 2 3 4 5 6; do
-    CS=$(mca-cli-op info 2>/dev/null | grep -E '^\s*Status' | head -1 | sed 's/^\s*//')
-    echo "$CS" | grep -qi 'connected' && ! echo "$CS" | grep -qiE 'disconnected|unable' && break
-    sleep 10
+# Controller contact (information only: it can take a minute or two)
+if [ "$NET" -eq 1 ] && command -v mca-cli-op >/dev/null 2>&1; then
+  say "Checking contact with the UniFi controller (up to about 60 seconds)..."
+  CS=""; INFO=""
+  for k in 1 2 3 4 5 6; do
+    say "  checking controller ($k/6)..."
+    INFO=$(timeout 8 mca-cli-op info 2>/dev/null)
+    CS=$(printf '%s\n' "$INFO" | grep -E '^[[:space:]]*Status' | head -1 | sed 's/^[[:space:]]*//')
+    printf '%s' "$CS" | grep -qi 'connected' && ! printf '%s' "$CS" | grep -qiE 'disconnected|unable' && break
+    [ "$k" -lt 6 ] && pause 10
   done
-  if echo "$CS" | grep -qi 'connected' && ! echo "$CS" | grep -qiE 'disconnected|unable'; then
+  URL=$(printf '%s\n' "$INFO" | grep -iE '^[[:space:]]*inform' | head -1 | sed 's/^[[:space:]]*//')
+  [ -n "$URL" ] && say "  $URL"
+  if printf '%s' "$CS" | grep -qi 'connected' && ! printf '%s' "$CS" | grep -qiE 'disconnected|unable'; then
     ok "Controller: ${CS#*:}"
   else
     warn "Controller not confirmed yet (${CS:-no status}). Ask the UniFi admin to check in a few minutes."
+    warn "If it stays offline, check that the controller allows the new IP (firewall/allowlist)."
   fi
 fi
 
@@ -264,7 +406,7 @@ if [ "$F" -eq 0 ]; then
   say "settings. Otherwise the old IP comes back."
 else
   say "${R}${B}Something didn't work.${N}"
-  if [ "$GWFAIL" -eq 1 ]; then
+  if [ "$GWFAIL" -eq 1 ] && [ "$NET" -eq 0 ]; then
     say "  - Check that the IP, mask and gateway match what the provider gave you."
     say "  - Check that the internet cable is plugged into port $WAN and the provider's box is on."
   fi
