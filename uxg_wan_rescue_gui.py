@@ -28,16 +28,28 @@ except ImportError:  # shown nicely in the GUI at start-up
 
 APP_TITLE = "UniFi WAN Rescue"
 SCRIPT_NAME = "uxg-wan-rescue.sh"
+VERSION_FILE = "version.txt"  # written by the build (release tag)
 
-# Lists ports on the gateway as: name|state|ips|default-mark
+# Lists ports on the gateway as: name|state|ips|default-mark|lan-mark
 LIST_PORTS_CMD = r"""
+export PATH="${PATH:-/usr/bin:/bin}:/usr/local/sbin:/usr/sbin:/sbin"
 DEF=$(ip -4 route show default 2>/dev/null | awk '{m=0; for(i=1;i<=NF;i++){if($i=="dev")d=$(i+1); if($i=="metric")m=$(i+1)} print m, d}' | sort -n | awk 'NR==1{print $2}')
 [ -n "$DEF" ] || DEF=$(ip -4 route show table all 2>/dev/null | awk '/^default/ {for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+# The LAN side: ports in a bridge/switch, and the port this SSH session arrives on
+CDEV=""; SDEV=""
+set -- ${SSH_CONNECTION:-}
+if [ -n "${1:-}" ]; then
+  CDEV=$(ip -4 route get "$1" 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')
+  SDEV=$(ip -4 -o addr show 2>/dev/null | awk -v a="$3" '{split($4,x,"/"); if(x[1]==a){print $2; exit}}')
+fi
 for ifc in $(ip -o link show | awk -F': ' '{print $2}' | cut -d@ -f1 | grep -E '^eth[0-9]+(\.[0-9]+)?$|^sfp'); do
   st=$(cat /sys/class/net/$ifc/operstate 2>/dev/null)
   ips=$(ip -4 -o addr show dev $ifc 2>/dev/null | awk '{print $4}' | paste -sd, -)
   d=""; [ "$ifc" = "$DEF" ] && d=default
-  echo "$ifc|$st|$ips|$d"
+  lan=""
+  for i in "$ifc" "${ifc%%.*}"; do [ -e "/sys/class/net/$i/master" ] && lan=lan; done
+  { [ "$ifc" = "$CDEV" ] || [ "$ifc" = "$SDEV" ]; } && lan=lan
+  echo "$ifc|$st|$ips|$d|$lan"
 done
 """
 
@@ -49,6 +61,14 @@ def resource_path(name: str) -> str:
     return os.path.join(base, name)
 
 
+def app_version() -> str:
+    try:
+        with open(resource_path(VERSION_FILE), encoding="utf-8") as f:
+            return f.read().strip() or "dev"
+    except OSError:
+        return "dev"
+
+
 def guess_lan_gateway() -> str:
     """The laptop's default gateway is usually the UXG's LAN address."""
     try:
@@ -56,7 +76,13 @@ def guess_lan_gateway() -> str:
             out = subprocess.run(["route", "print", "-4", "0.0.0.0"], capture_output=True,
                                  text=True, timeout=5,
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
-            m = re.search(r"^\s*0\.0\.0\.0\s+0\.0\.0\.0\s+(\d+\.\d+\.\d+\.\d+)", out, re.M)
+            # Several default routes (cable + Wi-Fi): Windows uses the lowest metric, and the
+            # cable normally has the lowest metric, so pick that one.
+            rows = re.findall(r"^\s*0\.0\.0\.0\s+0\.0\.0\.0\s+(\d+\.\d+\.\d+\.\d+)\s+\S+\s+(\d+)\s*$",
+                              out, re.M)
+            if rows:
+                return min(rows, key=lambda r: int(r[1]))[0]
+            m = None
         else:
             # With both Wi-Fi and a cable connected, prefer the gateway on the cable.
             hw = subprocess.run(["networksetup", "-listallhardwareports"], capture_output=True,
@@ -119,16 +145,40 @@ def validate(ip: str, mask: str, gw: str):
     return str(ip_a), prefix, str(gw_a)
 
 
+class NoAdminRights(Exception):
+    pass
+
+
+def run_cmd(client, cmd, stdin=None, timeout=20):
+    """Run a short command over SSH. Returns (exit code, stdout)."""
+    i, o, _ = client.exec_command(cmd, timeout=timeout)
+    if stdin is not None:
+        i.write(stdin)
+        i.flush()
+    i.channel.shutdown_write()
+    out = o.read().decode(errors="replace")
+    return o.channel.recv_exit_status(), out
+
+
+def list_ports(client):
+    """[(name, cable state, ips, "default" or "", "lan" or "")] for the gateway's ports."""
+    _, out = run_cmd(client, LIST_PORTS_CMD)
+    return [tuple((ln.split("|") + [""] * 5)[:5]) for ln in out.strip().splitlines() if ln.strip()]
+
+
 # ---------------------------------------------------------------- app
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title(APP_TITLE)
+        self.version = app_version()
+        self.title(f"{APP_TITLE} {self.version}")
         self.minsize(640, 620)
         self.q: "queue.Queue[tuple]" = queue.Queue()
         self.client = None
         self.busy = False
         self.ports = []
+        self.sudo = None      # None = logged in as root, "nopass" = sudo -n, "pass" = sudo -S
+        self._pw = ""
 
         pad = {"padx": 10, "pady": 4}
         root = ttk.Frame(self, padding=12)
@@ -198,6 +248,7 @@ class App(tk.Tk):
         self.banner = tk.Label(root, text="", font=("TkDefaultFont", 13, "bold"), anchor="w",
                                justify="left", padx=8, pady=6)
         self.banner.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(8, 2))
+        self._banner_default = (self.banner.cget("background"), self.banner.cget("foreground"))
         logf = ttk.Frame(root)
         logf.grid(row=6, column=0, columnspan=3, sticky="nsew")
         root.rowconfigure(6, weight=1)
@@ -237,8 +288,8 @@ class App(tk.Tk):
 
     def set_banner(self, text, kind):
         colors = {"ok": ("#1f7a1f", "white"), "fail": ("#b00020", "white"),
-                  "info": ("#e8eef8", "#1a3d7c"), "": (self.cget("bg"), "black")}
-        bg, fg = colors.get(kind, colors[""])
+                  "info": ("#e8eef8", "#1a3d7c")}
+        bg, fg = colors.get(kind, self._banner_default)  # default follows light/dark mode
         self.banner.configure(text=text, background=bg, foreground=fg)
 
     def set_busy(self, busy):
@@ -277,11 +328,16 @@ class App(tk.Tk):
             return
         if self.client:
             self.client.close(); self.client = None
+        self.ports = []
+        self.port_box["values"] = []
+        self.port_box.set("")
+        self.conn_status.configure(text="Connecting...", foreground="#777")
         self.set_banner("Connecting...", "info")
         self.write(f"Connecting to {host}...", "info")
         self.run_bg(self._connect_worker, host, user, pw)
 
     def _connect_worker(self, host, user, pw):
+        c = None
         try:
             c = paramiko.SSHClient()
             # Gateways are reached on the local LAN and often get reset/replaced,
@@ -291,45 +347,85 @@ class App(tk.Tk):
                       look_for_keys=False, allow_agent=False)
             # Keep the session alive while the technician looks up the ISP details.
             c.get_transport().set_keepalive(15)
-            _, out, err = c.exec_command(LIST_PORTS_CMD, timeout=20)
-            lines = out.read().decode(errors="replace").strip().splitlines()
-            ports = []
-            for ln in lines:
-                parts = (ln.split("|") + ["", "", "", ""])[:4]
-                ports.append(parts)
-            self.q.put(("connected", c, ports))
+            sudo = self._detect_sudo(c, pw)
+            ports = list_ports(c)
+            self.q.put(("connected", c, ports, sudo, pw))
+        except NoAdminRights as e:
+            if c:
+                c.close()
+            self.q.put(("error", "This user can't make changes.", str(e)))
         except paramiko.AuthenticationException:
+            if c:
+                c.close()
             self.q.put(("error", "Login failed.",
                         "Check the username and password. Ask the UniFi admin for the device SSH "
                         "login (UniFi controller: Settings → Control Plane/System → Advanced → "
                         "Device Authentication)."))
         except Exception as e:
+            if c:
+                c.close()
             self.q.put(("error", "Couldn't reach the gateway.",
                         f"{e}\n\nCheck the cable, and that the address is right. "
                         "The gateway is usually your computer's default gateway (often 192.168.1.1)."))
 
-    def on_connected(self, client, ports):
-        self.client = client
+    def _detect_sudo(self, c, pw):
+        """None if logged in as root, else how to get root with sudo."""
+        if run_cmd(c, "id -u")[1].strip() == "0":
+            return None
+        if run_cmd(c, "sudo -n true")[0] == 0:
+            return "nopass"
+        if run_cmd(c, "sudo -S -p '' true", stdin=pw + "\n")[0] == 0:
+            return "pass"
+        raise NoAdminRights("The user is not root and can't use sudo. Log in as root "
+                            "(UniFi controller: Device Authentication).")
+
+    def show_ports(self, ports, keep=None):
+        """Fill the port list. Pre-select the current internet port only if it is known and
+        not a LAN port; otherwise leave it empty so the technician has to choose."""
         self.ports = ports
-        labels, default_idx = [], 0
-        for i, (name, state, ips, d) in enumerate(ports):
+        labels, default_idx = [], None
+        for i, (name, state, ips, d, lan) in enumerate(ports):
             lbl = f"{name}   cable: {state or '?'}   IP: {ips or '-'}"
-            if d:
-                lbl += "   ← current internet port"
+            if lan:
+                lbl += "   (LAN \u2013 can't be used)"
+            elif d:
+                lbl += "   \u2190 current internet port"
+                default_idx = i
+            if keep == name and not lan:
                 default_idx = i
             labels.append(lbl)
         self.port_box["values"] = labels
-        if labels:
+        if default_idx is not None:
             self.port_box.current(default_idx)
+        else:
+            self.port_box.set("")
+        return default_idx
+
+    def on_connected(self, client, ports, sudo, pw):
+        self.client = client
+        self.sudo, self._pw = sudo, (pw if sudo == "pass" else "")
+        default_idx = self.show_ports(ports)
         self.conn_status.configure(text=f"Connected to {self.host.get().strip()}", foreground="#1f7a1f")
         self.write(f"Connected. Found {len(ports)} port(s).", "ok")
         self.set_banner("Connected. Fill in the new settings from the provider.", "info")
         self.set_busy(False)
-        if not labels:
+        if not ports:
             self.write("No ports found. Is this a UniFi gateway?", "fail")
+        elif default_idx is None:
+            self.write("[!] Couldn't detect the internet port. Pick it yourself, "
+                       "and make sure it is NOT the LAN port.", "warn")
+            self.set_banner("Pick the internet port yourself (not the LAN port), "
+                            "then fill in the new settings.", "info")
         self.fields[0].focus_set()
 
+    def on_ports(self, ports, keep):
+        self.show_ports(ports, keep)
+        self.set_busy(False)
+        self.write("Port list updated.", "info")
+
     def on_error(self, title, detail):
+        if self.client is None:
+            self.conn_status.configure(text="Not connected", foreground="#b00020")
         self.set_busy(False)
         self.set_banner(title, "fail")
         self.write(f"{title} {detail.splitlines()[0] if detail else ''}", "fail")
@@ -346,9 +442,14 @@ class App(tk.Tk):
             return
         idx = self.port_box.current()
         if idx < 0:
-            messagebox.showwarning(APP_TITLE, "Pick the internet port.")
+            messagebox.showwarning(APP_TITLE, "Pick the internet port first.")
             return
-        port, _, old_ips, _ = self.ports[idx]
+        port, _, old_ips, _, lan = self.ports[idx]
+        if lan:
+            messagebox.showwarning(APP_TITLE, f"{port} is the LAN side (where this computer is "
+                                   "connected). Changing it would cut the connection.\n\n"
+                                   "Pick the internet port.")
+            return
         transport = self.client.get_transport()
         if transport is None or not transport.is_active():
             self.client.close()
@@ -375,7 +476,7 @@ class App(tk.Tk):
         args = ["-i", port, "-a", f"{ip}/{prefix}", "-g", gw, "-y"] + (["-n"] if dry else [])
         self.write("")
         self.write(("Test run (no changes): " if dry else "Applying: ") + " ".join(args), "info")
-        self.set_banner("Working... this takes about 15 seconds." if not dry else "Testing...", "info")
+        self.set_banner("Working... this takes up to about a minute." if not dry else "Testing...", "info")
         self.run_bg(self._apply_worker, args, dry)
 
     def _apply_worker(self, args, dry):
@@ -383,10 +484,16 @@ class App(tk.Tk):
             with open(resource_path(SCRIPT_NAME), "rb") as f:
                 script = f.read().replace(b"\r\n", b"\n")
             cmd = "bash -s -- " + " ".join(shlex.quote(a) for a in args)
+            if self.sudo == "nopass":
+                cmd = "sudo -n " + cmd
+            elif self.sudo == "pass":
+                cmd = "sudo -S -p '' " + cmd
             chan = self.client.get_transport().open_session()
-            chan.settimeout(90)
+            chan.settimeout(180)  # the script prints progress at least every ~20 s
             chan.set_combine_stderr(True)
             chan.exec_command(cmd)
+            if self.sudo == "pass":
+                chan.sendall((self._pw + "\n").encode())
             chan.sendall(script)
             chan.shutdown_write()
             buf = b""
@@ -405,6 +512,12 @@ class App(tk.Tk):
             self.q.put(("error", "The connection was lost while working.",
                         f"{e}\n\nIf the IP was changed, restarting the gateway undoes it."))
 
+    def _refresh_worker(self, keep):
+        try:
+            self.q.put(("ports", list_ports(self.client), keep))
+        except Exception as e:
+            self.q.put(("error", "Couldn't update the port list.", str(e)))
+
     def on_line(self, line):
         line = re.sub(r"\x1b\[[0-9;]*m", "", line).rstrip()
         if line.startswith("+ ") or line.startswith("  [test]"):
@@ -420,6 +533,9 @@ class App(tk.Tk):
             else:
                 self.set_banner("The test stopped. See the messages below.", "fail")
         elif code == 0:
+            idx = self.port_box.current()
+            keep = self.ports[idx][0] if idx >= 0 else None
+            self.run_bg(self._refresh_worker, keep)
             self.set_banner("Done! The gateway is back on the internet.\n"
                             "Don't restart it until the UniFi admin confirms the new settings.", "ok")
             messagebox.showinfo(APP_TITLE, "Done! The gateway is back on the internet.\n\n"

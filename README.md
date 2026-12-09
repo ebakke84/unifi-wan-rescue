@@ -1,6 +1,6 @@
 # UniFi WAN Rescue
 
-A small Windows/macOS app that changes the public (WAN) IP on a UniFi UXG gateway
+A small Windows/macOS app that changes the fixed public (WAN) IP on a UniFi UXG gateway
 when it's offline and can't reach its controller. No factory reset, no terminal.
 
 It connects to the gateway over SSH from the LAN, lists its ports, and runs the
@@ -17,12 +17,16 @@ repo page): `UniFi-WAN-Rescue.exe` for Windows, `UniFi-WAN-Rescue-macOS.zip` for
 3. Open the app. The gateway address is filled in for you. Enter the device SSH
    **username** (pre-filled with `root`) and **password**, and click **Connect**.
    The login is set in the UniFi controller under Settings → Control Plane/System →
-   Advanced → Device Authentication.
-4. Check the internet port (the current one is marked), then fill in the new IP,
-   subnet mask and gateway from the provider.
+   Advanced → Device Authentication. A user other than root needs sudo rights.
+4. Check the internet port. The current one is marked; if it can't be detected, the
+   list is left empty and you pick it yourself. LAN ports (where the laptop is
+   connected) are marked and can't be chosen. Then fill in the new IP, subnet mask
+   and gateway from the provider.
 5. Click **Test only**, then **Change IP**.
 
 To undo, restart the gateway.
+
+The version is shown in the app's title bar (for example *UniFi WAN Rescue v1.3*).
 
 ## Updating to a new version
 
@@ -52,15 +56,20 @@ if [ -n "$Z" ]; then
 else
   APP=$(ls -t | grep -E '^UniFi WAN Rescue.*\.app$' | head -1)
 fi
-rm -rf "/Applications/UniFi WAN Rescue.app"
-mv "$APP" "/Applications/UniFi WAN Rescue.app"
-xattr -dr com.apple.quarantine "/Applications/UniFi WAN Rescue.app"
-open "/Applications/UniFi WAN Rescue.app"
+if [ -n "$APP" ] && [ -d "$APP" ]; then
+  rm -rf "/Applications/UniFi WAN Rescue.app"
+  mv "$APP" "/Applications/UniFi WAN Rescue.app"
+  xattr -dr com.apple.quarantine "/Applications/UniFi WAN Rescue.app"
+  open "/Applications/UniFi WAN Rescue.app"
+else
+  echo "Found no UniFi WAN Rescue download in Downloads. Nothing was changed."
+fi
 ```
 
 It always uses the newest zip in Downloads (also if the browser named it
 `UniFi-WAN-Rescue-macOS (1).zip`), so an older copy left there is never installed by
 mistake. If Safari already unzipped the download, it uses the newest app instead.
+If no download is found, the installed app is left alone.
 
 The same commands work for a first-time install.
 
@@ -84,6 +93,8 @@ for macOS, and a code-signing certificate for Windows.
 
 ### Automatic (GitHub Actions)
 
+Every build first runs the tests (see *Tests*); if they fail, nothing is built.
+
 Push this folder to a GitHub repo. Then either:
 - run the **Build apps** workflow by hand (Actions tab → Build apps → Run workflow), and
   download the .exe and the macOS .zip from the run's artifacts, or
@@ -104,11 +115,28 @@ pyinstaller --windowed --name "UniFi WAN Rescue" --add-data "uxg-wan-rescue.sh:.
 
 To run from source: `pip install paramiko` then `python uxg_wan_rescue_gui.py`.
 
+## Tests
+
+```
+bash tests/test_script.sh                    # the script against a simulated UXG
+python -m unittest discover -s tests -v      # the app's checks (no display needed)
+```
+
+The script test fakes `ip`, `iptables`, `pgrep` and friends, so it needs no root and
+changes nothing. It covers dual WAN, NAT rules (exact IP match, order kept, comments
+never executed), policy rules, `linkdown` routes, an empty `resolv.conf` behind a
+symlink, and that LAN, DHCP and PPPoE ports are refused.
+
 ## Notes
 
 - The SSH host key is accepted on first connection (the gateway is on the local LAN).
 - The macOS build from `macos-latest` is for Apple Silicon. Build on an Intel Mac for Intel.
-- Sets a static IPv4 address, also /32. If the WAN used DHCP or PPPoE before, the old
-  DHCP client or PPPoE session on that port is stopped. IPv6 is not changed.
+- Only for a WAN that already has a fixed IPv4 address (also /32). A WAN on DHCP or
+  PPPoE is refused: the gateway manages those itself, and changing the connection type
+  must be done in the UniFi controller. IPv6 is not changed.
+- An existing VLAN-tagged WAN (e.g. `eth2.102`) can be changed, but the tool can't
+  create a VLAN or change its ID.
+- The port the laptop is connected through, and ports in a LAN bridge, are refused,
+  so the tool can't cut its own connection.
 - The change is temporary until the controller provisions the gateway with the same
   settings. A reboot before that brings back the old settings.
