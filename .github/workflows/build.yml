@@ -2,8 +2,10 @@ name: Build apps
 
 on:
   push:
-    tags: ["v*"]
-  workflow_dispatch:
+    branches: [main]   # tests on every change to main
+    tags: ["v*"]       # tests + apps attached to the release
+  pull_request:        # tests only
+  workflow_dispatch:   # tests + apps as run artifacts
 
 permissions:
   contents: write   # trengs for å legge byggene i releasen
@@ -25,6 +27,8 @@ jobs:
 
   build:
     needs: test    # ingen bygg hvis testene feiler
+    # Apper bygges bare for releaser (tag) og ved manuell kjøring, ikke ved vanlige pushes
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
     strategy:
       fail-fast: false   # ett bygg som feiler, stopper ikke det andre
       matrix:
