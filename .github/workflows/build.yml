@@ -8,7 +8,7 @@ on:
   workflow_dispatch:   # tests + apps as run artifacts
 
 permissions:
-  contents: write   # trengs for å legge byggene i releasen
+  contents: read
 
 jobs:
   test:
@@ -20,8 +20,10 @@ jobs:
           python-version: "3.12"
       - name: Shell script checks
         run: |
-          shellcheck -S error uxg-wan-rescue.sh tests/test_script.sh
+          shellcheck -S error uxg-wan-rescue.sh tests/*.sh
           bash tests/test_script.sh
+      - name: Script against real Linux routing (private network namespace)
+        run: sudo bash tests/test_routes.sh
       - name: App unit tests
         run: python -m unittest discover -s tests -v
 
@@ -29,6 +31,8 @@ jobs:
     needs: test    # ingen bygg hvis testene feiler
     # Apper bygges bare for releaser (tag) og ved manuell kjøring, ikke ved vanlige pushes
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+    permissions:
+      contents: write   # trengs for å legge byggene i releasen
     strategy:
       fail-fast: false   # ett bygg som feiler, stopper ikke det andre
       matrix:
@@ -75,7 +79,25 @@ jobs:
             --add-data "uxg-wan-rescue.sh:." \
             --add-data "version.txt:." \
             uxg_wan_rescue_gui.py
+          # Text for the macOS "local network" question, then sign again (ad hoc)
+          APP="dist/UniFi WAN Rescue.app"
+          plutil -replace NSLocalNetworkUsageDescription -string "Needed to connect to the UniFi gateway you are plugged into." "$APP/Contents/Info.plist"
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --deep --strict "$APP"
           cd dist && ditto -c -k --keepParent "UniFi WAN Rescue.app" "UniFi-WAN-Rescue-macOS.zip"
+
+      - name: Start the finished app (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $p = Start-Process "dist/UniFi-WAN-Rescue.exe" "--self-test" -PassThru
+          if (-not $p.WaitForExit(90000)) { $p.Kill(); throw "The app did not finish" }
+          if ($p.ExitCode -ne 0) { throw "Self-test failed: $($p.ExitCode)" }
+
+      - name: Start the finished app (macOS)
+        if: runner.os == 'macOS'
+        timeout-minutes: 2
+        run: '"dist/UniFi WAN Rescue.app/Contents/MacOS/UniFi WAN Rescue" --self-test'
 
       - uses: actions/upload-artifact@v4
         with:

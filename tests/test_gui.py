@@ -100,6 +100,12 @@ class Ports(unittest.TestCase):
             self.assertEqual(g.app_version(), "dev")
 
 
+class ConnectHint(unittest.TestCase):
+    def test_mac_mentions_local_network(self):
+        self.assertIn("Local Network", g.connect_hint("Darwin"))
+        self.assertNotIn("Local Network", g.connect_hint("Windows"))
+
+
 class RemoteCommand(unittest.TestCase):
     """The command that starts the script on the gateway, run in a real bash against a
     fake sudo that behaves like the real one (clears the environment, and with -S reads

@@ -30,7 +30,7 @@ repo page): `UniFi-WAN-Rescue.exe` for Windows, `UniFi-WAN-Rescue-macOS.zip` for
 
 To undo, restart the gateway.
 
-The version is shown in the app's title bar (for example *UniFi WAN Rescue v1.3*).
+The version is shown in the app's title bar (for example *UniFi WAN Rescue v1.5*).
 
 ## Updating to a new version
 
@@ -86,6 +86,11 @@ The same commands work for a first-time install.
   the internet" flag), or System Settings → Privacy & Security → *Open Anyway*.
   This is needed once for every new download.
 
+**macOS: allow the local network.** macOS 15 and later may ask whether the app can find
+devices on your local network. Choose *Allow*. Otherwise the connection fails, often with
+"No route to host". To change it later: System Settings → Privacy & Security → *Local
+Network* → turn on *UniFi WAN Rescue*, then quit and reopen the app.
+
 If it still won't start on a Mac, check the architecture: the release build is for Apple
 Silicon (M1 or newer). On an Intel Mac (Apple menu → About This Mac shows *Intel*), build
 it yourself (see *Build*).
@@ -103,7 +108,7 @@ built only for a release tag or a manual run, and only if the tests pass.
 Push this folder to a GitHub repo. Then either:
 - run the **Build apps** workflow by hand (Actions tab → Build apps → Run workflow), and
   download the .exe and the macOS .zip from the run's artifacts, or
-- publish a release with a new tag such as `v1.3` (or `git tag v1.3 && git push --tags`).
+- publish a release with a new tag such as `v1.6` (or `git tag v1.6 && git push --tags`).
   The workflow builds both apps and attaches them to that release.
 
 ### By hand
@@ -124,6 +129,7 @@ To run from source: `pip install paramiko` then `python uxg_wan_rescue_gui.py`.
 
 ```
 bash tests/test_script.sh                    # the script against a simulated UXG
+sudo bash tests/test_routes.sh               # the script against real Linux routing
 python -m unittest discover -s tests -v      # the app's checks (no display needed)
 ```
 
@@ -131,7 +137,10 @@ The script test fakes `ip`, `iptables`, `pgrep` and friends, so it needs no root
 changes nothing. It covers dual WAN, NAT rules (exact IP match, order kept, comments
 never executed), policy rules, `linkdown` routes, an empty `resolv.conf` behind a
 symlink, policy rules sharing a priority, and that LAN, DHCP and PPPoE ports and the
-SSH port (also under sudo) are refused. The app tests also run the sudo command in a
+SSH port (also under sudo) are refused. The routing
+test runs the script in a private Linux network namespace with two WAN ports (the
+machine's own network is not touched). It covers backup WAN, load balancing, extra public
+IPs and a broken SSH connection. The app tests also run the sudo command in a
 real shell against a fake sudo, to check that the password never reaches the script.
 
 ## Notes
@@ -144,9 +153,14 @@ real shell against a fake sudo, to check that the password never reaches the scr
 - An existing VLAN-tagged WAN (e.g. `eth2.102`) can be changed, but the tool can't
   create a VLAN or change its ID.
 - The port the laptop is connected through, and ports in a LAN bridge, are refused,
-  so the tool can't cut its own connection. The SSH port is found from the open SSH
-  connections (`ss`) as well as `SSH_CONNECTION`, so this also works when the script
-  is run by hand with `sudo` (which normally removes `SSH_CONNECTION`).
+  so the tool can't cut its own connection. This also works when the script is run by
+  hand with `sudo`. Other people's SSH sessions are ignored.
+- Two WANs: the priority (metric) of each WAN is kept, and in a load-balanced route only
+  the changed WAN's part is replaced.
+- Several public IPs on the port: only the first one is replaced. The others, and port
+  forwards to them, are kept, and the app says so.
+- The script runs only after the gateway has received all of it, and it finishes the
+  change even if the SSH connection is lost halfway.
 - With sudo and a password, the app runs `sudo -k -S`: sudo always reads the password
   line itself, so it can never be passed on to the script.
 - NAT rules are changed with `xargs`, which never runs code from rule text. A rule

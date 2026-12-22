@@ -33,8 +33,9 @@ VERSION_FILE = "version.txt"  # written by the build (release tag)
 # Lists ports on the gateway as: name|state|ips|default-mark|lan-mark
 LIST_PORTS_CMD = r"""
 export PATH="${PATH:-/usr/bin:/bin}:/usr/local/sbin:/usr/sbin:/sbin"
-DEF=$(ip -4 route show default 2>/dev/null | awk '{m=0; for(i=1;i<=NF;i++){if($i=="dev")d=$(i+1); if($i=="metric")m=$(i+1)} print m, d}' | sort -n | awk 'NR==1{print $2}')
-[ -n "$DEF" ] || DEF=$(ip -4 route show table all 2>/dev/null | awk '/^default/ {for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+best_default() { awk '/^default/{m=0; d=""; for(i=1;i<NF;i++){if($i=="dev"&&d=="")d=$(i+1); if($i=="metric")m=$(i+1)} if(d!="")print m, d}' | sort -n | awk 'NR==1{print $2}'; }
+DEF=$(ip -4 -o route show default 2>/dev/null | best_default)
+[ -n "$DEF" ] || DEF=$(ip -4 -o route show table all 2>/dev/null | best_default)
 # The LAN side: ports in a bridge/switch, and the port this SSH session arrives on
 CDEV=""; SDEV=""
 set -- ${SSH_CONNECTION:-}
@@ -158,6 +159,17 @@ def run_cmd(client, cmd, stdin=None, timeout=20):
     i.channel.shutdown_write()
     out = o.read().decode(errors="replace")
     return o.channel.recv_exit_status(), out
+
+
+def connect_hint(system=None):
+    """What to check when the gateway can't be reached."""
+    hint = ("Check the cable, and that the address is right. "
+            "The gateway is usually your computer's default gateway (often 192.168.1.1).")
+    if (system or platform.system()) == "Darwin":
+        hint += ("\n\nOn a Mac: if macOS asked whether the app may find devices on your local network, "
+                 "the answer must be Allow. Check System Settings \u2192 Privacy & Security \u2192 "
+                 "Local Network, turn on UniFi WAN Rescue, then quit and reopen the app.")
+    return hint
 
 
 def build_remote_cmd(args, sudo):
@@ -308,7 +320,7 @@ class App(tk.Tk):
 
     def set_banner(self, text, kind):
         colors = {"ok": ("#1f7a1f", "white"), "fail": ("#b00020", "white"),
-                  "info": ("#e8eef8", "#1a3d7c")}
+                  "info": ("#e8eef8", "#1a3d7c"), "warn": ("#f0c040", "#222")}
         bg, fg = colors.get(kind, self._banner_default)  # default follows light/dark mode
         self.banner.configure(text=text, background=bg, foreground=fg)
 
@@ -336,7 +348,8 @@ class App(tk.Tk):
                 getattr(self, "on_" + kind)(*data)
         except queue.Empty:
             pass
-        self.after(100, self.poll)
+        finally:  # keep the window alive even if one message fails
+            self.after(100, self.poll)
 
     # ------------------------------------------------ connect
     def connect(self):
@@ -384,9 +397,10 @@ class App(tk.Tk):
         except Exception as e:
             if c:
                 c.close()
+            # paramiko hides the real reason ("No route to host") inside .errors
+            e = next(iter(getattr(e, "errors", None).values())) if getattr(e, "errors", None) else e
             self.q.put(("error", "Couldn't reach the gateway.",
-                        f"{e}\n\nCheck the cable, and that the address is right. "
-                        "The gateway is usually your computer's default gateway (often 192.168.1.1)."))
+                        f"{e}\n\n{connect_hint()}"))
 
     def _detect_sudo(self, c, pw):
         """None if logged in as root, else how to get root with sudo."""
@@ -441,7 +455,7 @@ class App(tk.Tk):
 
     def on_refresh_failed(self, msg):
         self.set_busy(False)
-        self.write(f"[!] The IP change worked, but the port list couldn't be updated ({msg}). "
+        self.write(f"[!] The port list couldn't be updated ({msg}). "
                    "Click Connect to refresh it.", "warn")
 
     def on_ports(self, ports, keep):
@@ -491,9 +505,11 @@ class App(tk.Tk):
                 APP_TITLE,
                 "Change the gateway's public IP?\n\n"
                 f"Internet port:  {port}\n"
-                f"Old IP:  {old_ips or 'none'}\n"
+                f"Old IP:  {old_ips.split(',')[0] or 'none'}\n"
                 f"New IP:  {ip}/{prefix}\n"
                 f"Gateway:  {gw}\n\n"
+                + (f"This port also has other public IPs ({old_ips.split(',', 1)[1]}). They are kept, "
+                   "but may stop working. Tell the UniFi admin.\n\n" if "," in old_ips else "") +
                 "Before you continue: has the UniFi admin entered the same new IP in the "
                 "UniFi controller? If not, the controller may change it back later.",
                 icon="warning")
@@ -502,7 +518,7 @@ class App(tk.Tk):
         args = ["-i", port, "-a", f"{ip}/{prefix}", "-g", gw, "-y"] + (["-n"] if dry else [])
         self.write("")
         self.write(("Test run (no changes): " if dry else "Applying: ") + " ".join(args), "info")
-        self.set_banner("Working... this takes up to about a minute." if not dry else "Testing...", "info")
+        self.set_banner("Working... this takes usually under a minute." if not dry else "Testing...", "info")
         self.run_bg(self._apply_worker, args, dry)
 
     def _apply_worker(self, args, dry):
@@ -538,7 +554,7 @@ class App(tk.Tk):
         try:
             self.q.put(("ports", list_ports(self.client), keep))
         except Exception as e:
-            # The IP change itself succeeded: don't turn the green result red.
+            # Must not replace the result of the change itself.
             self.q.put(("refresh_failed", str(e)))
 
     def on_line(self, line):
@@ -555,15 +571,19 @@ class App(tk.Tk):
                 self.set_banner("Test OK. Nothing was changed. Click 'Change IP' to apply.", "info")
             else:
                 self.set_banner("The test stopped. See the messages below.", "fail")
-        elif code == 0:
-            idx = self.port_box.current()
-            keep = self.ports[idx][0] if idx >= 0 else None
-            self.run_bg(self._refresh_worker, keep)
+            return
+        # The addresses may have changed also when something failed: show the current ones
+        idx = self.port_box.current()
+        self.run_bg(self._refresh_worker, self.ports[idx][0] if idx >= 0 else None)
+        if code == 0:
             self.set_banner("Done! The gateway is back on the internet.\n"
                             "Don't restart it until the UniFi admin confirms the new settings.", "ok")
             messagebox.showinfo(APP_TITLE, "Done! The gateway is back on the internet.\n\n"
                                 "It should show as online in UniFi within 1-2 minutes. "
                                 "Tell the UniFi admin, and don't restart the gateway until they confirm.")
+        elif code == 3:
+            self.set_banner("The new IP works, but name lookup (DNS) does not.\n"
+                            "Don't undo it. Wait a few minutes, then ask the UniFi admin.", "warn")
         else:
             self.set_banner("Something didn't work. See the messages below.\n"
                             "To undo, restart the gateway (unplug power for 10 seconds).", "fail")
@@ -576,5 +596,15 @@ class App(tk.Tk):
         self.destroy()
 
 
+def self_test() -> int:
+    """Used by the build: can the finished app open its window, and is everything bundled?"""
+    app = App()
+    app.update()
+    app.destroy()
+    return 0 if paramiko is not None and os.path.exists(resource_path(SCRIPT_NAME)) else 1
+
+
 if __name__ == "__main__":
+    if "--self-test" in sys.argv:
+        sys.exit(self_test())
     App().mainloop()

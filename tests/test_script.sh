@@ -49,7 +49,7 @@ R
   cat >"$T/bin/ip" <<'EOF'
 #!/bin/bash
 M="$MOCK"; { printf 'ip'; for a in "$@"; do printf ' %s' "$a"; done; echo; } >>"$M/calls.log"
-a="$*"
+a="$*"; a="${a/-4 -o route/-4 route}"
 case "$a" in
   "-4 route show table all") cat "$M/routes_all";;
   "rule show") cat "$M/rules";;
@@ -85,7 +85,6 @@ EOF
 grep -q '^nameserver' "$UXG_RESCUE_ROOT/etc/resolv.conf" 2>/dev/null && exit 0; exit 2
 EOF
   printf '#!/bin/bash\necho "ping $*" >>"$MOCK/calls.log"; exit 0\n' >"$T/bin/ping"
-  printf '#!/bin/bash\n[ -f "$MOCK/ss" ] && cat "$MOCK/ss"; exit 0\n' >"$T/bin/ss"   # open SSH connections
   printf '#!/bin/bash\n[ "$1" = "-u" ] && echo 0 || /usr/bin/id "$@"\n' >"$T/bin/id"
   chmod +x "$T/bin/"*
   export MOCK="$M" UXG_RESCUE_ROOT="$T/root" UXG_RESCUE_LOG="$T/run.log" UXG_RESCUE_WAIT=0
@@ -103,8 +102,8 @@ has   "$C" "ip -4 route del default via 203.0.113.9 dev eth1 metric 100 table 20
 has   "$C" "ip -4 route del default via 203.0.113.9 dev eth1 metric 100 table main"     "old default removed in main"
 hasnt "$C" "blackhole"                                                     "blackhole route left alone"
 hasnt "$C" "dev eth2 metric"                                               "eth2 routes left alone"
-has   "$C" "ip -4 route replace default via 203.0.113.17 dev eth1 onlink table 201.eth1" "new default in 201.eth1"
-has   "$C" "ip -4 route replace default via 203.0.113.17 dev eth1 onlink table main"     "new default in main"
+has   "$C" "ip -4 route add default via 203.0.113.17 dev eth1 onlink metric 100 table 201.eth1" "new default in 201.eth1"
+has   "$C" "ip -4 route add default via 203.0.113.17 dev eth1 onlink metric 100 table main"     "new default in main"
 hasnt "$C" "table 202.eth2"                                                "202.eth2 not changed"
 hasnt "$C" "table 201.eth10"                                               "201.eth10 not changed"
 hasnt "$C" "table local"                                                   "local table not touched"
@@ -135,16 +134,11 @@ runit -i eth1 -a 203.0.113.20/29 -g 203.0.113.17 -y
 has   "$T/rc" "1" "stops"; has "$T/out.txt" "this SSH connection runs over eth1" "explains why"; hasnt "$M/calls.log" "addr flush" "nothing changed"
 cleanup
 
-echo "3b) Refuses the SSH port also under sudo (no SSH_CONNECTION; found with ss)"
-setup; echo eth1 >"$M/route_get_dev"; unset SSH_CONNECTION
-echo "0      0      [::ffff:203.0.113.10]:22      [::ffff:192.168.1.50]:50000" >"$M/ss"
-runit -i eth1 -a 203.0.113.20/29 -g 203.0.113.17 -y
+echo "3b) Refuses the SSH port also under sudo (SSH_CONNECTION removed, found in the parent process)"
+setup; echo eth1 >"$M/route_get_dev"
+RC="$T/rc" SSH_CONNECTION="192.168.1.50 50000 203.0.113.10 22" PATH="$T/bin:$PATH" bash -c 'env -u SSH_CONNECTION bash "$@"; echo $? >"$RC"' _ \
+  "$SCRIPT" -i eth1 -a 203.0.113.20/29 -g 203.0.113.17 -y >"$T/out.txt" 2>&1
 has   "$T/rc" "1" "stops"; has "$T/out.txt" "this SSH connection runs over eth1" "explains why"; hasnt "$M/calls.log" "addr flush" "nothing changed"
-cleanup
-setup; echo br0 >"$M/route_get_dev"
-echo "0      0      192.168.1.1:22      192.168.1.50:50000" >"$M/ss"
-runit -i eth1 -a 203.0.113.20/29 -g 203.0.113.17 -y
-has   "$T/rc" "0" "SSH over the LAN bridge does not block the WAN port"
 cleanup
 
 echo "4) Refuses a DHCP WAN, but not because of a DHCP client on eth10"
@@ -173,6 +167,22 @@ has   "$T/rc" "1" "leading-zero DNS refused"
 cleanup
 setup; runit -i eth1 -a 203.0.113.020/29 -g 203.0.113.17 -y
 has   "$T/rc" "1" "leading-zero IP refused"
+cleanup
+
+setup; runit -i eth1 -a 203.0.113.20/29 -g 8.8.4.4 -y
+has   "$T/rc" "1" "gateway outside the subnet refused"; hasnt "$M/calls.log" "addr flush" "nothing changed"
+cleanup
+setup; runit -i eth1 -a 203.0.113.23/29 -g 203.0.113.17 -y
+has   "$T/rc" "1" "broadcast address refused"
+cleanup
+setup; runit -h
+has   "$T/rc" "0" "-h works"; has "$T/out.txt" "-g gateway" "-h lists the options"
+cleanup
+
+echo "6b) Internet works but DNS does not"
+setup; printf '#!/bin/bash\nexit 2\n' >"$T/bin/getent"; runit -i eth1 -a 203.0.113.20/29 -g 203.0.113.17 -y
+has   "$T/rc" "3" "own exit code"; has "$T/out.txt" "Do NOT undo" "advises against undoing"
+has   "$T/out.txt" "run.log" "log file name is shown"
 cleanup
 
 echo "7) Dry run changes nothing"
